@@ -77,7 +77,8 @@ from campus_reconnect import (VERIFY_DNS_DEGRADED,
                               portal_reachable,
                               resolve_port, setup_logging, verify_internet,
                               wifi_reconnect, wifi_renew, wifi_state, PORTAL_ROOT)
-from campus_windows import CredentialStore, ProxyController, default_refresh
+from campus_windows import (DISCONNECTED_STATES, CredentialStore, ProxyController,
+                            default_refresh)
 from campus_install import data_directory, migrate_config, previous_install_directory
 from campus_tray_failover import (MODE_ORDER, TrayFailoverBridge, light_snapshot,
                                   parse_lock, parse_mode, tray_mode_label)
@@ -3750,7 +3751,7 @@ class TrayApp:
             self.log.warning("[代理守护] 连续三次代理探测失败：保留客户端，不自动停止或拉起窗口")
         return False
 
-    def _repair_standby_wifi(self, wifi, *, standby=True):
+    def _repair_standby_wifi(self, wifi, *, standby=True, reconnect_wifi=True):
         from campus_network import NetworkObserver
         from campus_snnu import BackupLinkResult, SnnuBackupLink
         from tools.netdiag import PowerShellRunner
@@ -3771,7 +3772,7 @@ class TrayApp:
                                      sleep=self.stop_event.wait), session=session,
                 target_ssid=cfg.get("ssid") or "SNNU", interface=wifi.interface,
                 if_index=wifi.if_index, source_ip=wifi.source_ip,
-                allow_auth=True, reconnect_wifi=True, port=cfg.get("port"),
+                allow_auth=True, reconnect_wifi=reconnect_wifi, port=cfg.get("port"),
                 operator=cfg.get("yys", "mobile"),
                 account_format=cfg.get("account_format", "plain"),
                 sleep=self.stop_event.wait, log=self.log.info)
@@ -3799,7 +3800,7 @@ class TrayApp:
     def _repair_active_wifi(self, wifi):
         return self._repair_standby_wifi(wifi, standby=False)
 
-    def _repair_lifeline_wifi(self):
+    def _repair_lifeline_wifi(self, *, wifi_only=False):
         from campus_network import resolve_roles
         from campus_snnu import SnnuAuthError
         from tools import netdiag
@@ -3814,9 +3815,26 @@ class TrayApp:
                 or (config.get("interface") and config["interface"] != wifi.name)):
             raise RepairDeferred("尚未确认目标无线网卡")
         from types import SimpleNamespace
-        result = self._repair_active_wifi(SimpleNamespace(
-            interface=wifi.name, if_index=wifi.if_index,
-            source_ip=engine._wifi_source_ip(report, wifi.if_index)))
+        binding = SimpleNamespace(interface=wifi.name, if_index=wifi.if_index,
+                                  source_ip=engine._wifi_source_ip(report, wifi.if_index))
+        if wifi_only:
+            ssid, state = wifi_state(wifi.name)
+            target = (config.get("ssid") or "SNNU").strip()
+            if not ssid and state.strip().casefold() in DISCONNECTED_STATES:
+                self.log.info("[校园 Wi-Fi] 尚未关联，尝试连接保存的 %s 配置", target)
+                ok = wifi_reconnect(target, self.log, profile=config.get("profile"),
+                                    interface=wifi.name)
+                raise RepairDeferred("Wi-Fi 已关联，等待复查地址" if ok else "校园 Wi-Fi 关联未完成")
+            if ssid != target:
+                raise RepairDeferred("目标校园 Wi-Fi 未确认，保留当前连接")
+            if not engine._valid_source_ipv4(binding.source_ip):
+                self.log.info("[校园 Wi-Fi] 已关联但缺少有效 IPv4，尝试 DHCP 续租")
+                wifi_renew(wifi.name, self.log)
+                raise RepairDeferred("已请求更新无线 IPv4，等待复查")
+            self.log.info("[校园 Wi-Fi] 已确认无线接口和 IPv4，开始检查校园认证页")
+            result = self._repair_standby_wifi(binding, standby=False, reconnect_wifi=False)
+        else:
+            result = self._repair_active_wifi(binding)
         if result.repair is None and result.error in (
                 SnnuAuthError.AUTH_PATH_UNCONFIRMED.value, SnnuAuthError.NO_IP.value):
             raise RepairDeferred(result.detail)
@@ -4029,7 +4047,7 @@ class TrayApp:
             self.log.warning("[无线会话恢复] 本轮安全检查未完成：%s", type(exc).__name__)
             return None
 
-    def _verify_lifeline_paths(self, primary, alternate):
+    def _verify_lifeline_paths(self, primary, alternate, *, on_missing_evidence=None):
         """Confirm the Windows route separately from physical link evidence."""
         verifier = self._build_path_verifier() if primary is not None or alternate is not None else None
         failed = False
@@ -4062,8 +4080,11 @@ class TrayApp:
             if self._automatic_setup_armed:
                 self._guard_proxy_health()
             return True
-        if failed and not partially_online:
-            return False
+        if not partially_online:
+            if failed:
+                return False
+            if on_missing_evidence is not None:
+                on_missing_evidence()
         return None
 
     def _observe_lifeline_uu(self, now=None):
@@ -4100,7 +4121,15 @@ class TrayApp:
                 return action(*args)
             return run
 
+        wifi_only_needed = False
+
+        def mark_missing_evidence():
+            nonlocal wifi_only_needed
+            wifi_only_needed = True
+
         def network_ok():
+            nonlocal wifi_only_needed
+            wifi_only_needed = False
             # Lifeline health must use the same interface-scoped verifier as
             # the dual-path recovery flow.  The old unbound probe could fail
             # on one public hostname (or use the wrong default route) and then
@@ -4130,9 +4159,18 @@ class TrayApp:
                             requests[candidate] = request
                 except Exception as exc:
                     self.log.info("[三层恢复] 活动接口快照暂不可用：%s", type(exc).__name__)
-            if not any(requests.values()):
-                self.log.info("[三层恢复] 缺少活动接口事实，暂不执行网络修复")
-            return self._verify_lifeline_paths(requests.get(role), requests.get(other))
+            return self._verify_lifeline_paths(
+                requests.get(role), requests.get(other), on_missing_evidence=mark_missing_evidence)
+
+        def wifi_only_repair():
+            if not wifi_only_needed:
+                return None
+            ok, _ = repair(wifi_only=True)
+            result = self._last_result
+            return ("校园 Wi-Fi 独立检查完成（公网=%s，认证状态=%s，错误码=%s）"
+                    % ("通过" if ok else "待复查", getattr(result.status, "value", "未分类"),
+                       result.error_code or "无"))
+
         def standby_repair():
             from campus_resilience import StandbyWifiGuard
             if not hasattr(self, "_standby_wifi_guard"):
@@ -4147,8 +4185,11 @@ class TrayApp:
                 self._standby_auth_notified = True
                 self.notify("无线备用连接待恢复", result.detail or "无线公网未恢复，将继续检查")
 
-        def repair():
-            result = self._repair_lifeline_wifi()
+        def repair(*, wifi_only=False):
+            if wifi_only:
+                result = self._repair_lifeline_wifi(wifi_only=True)
+            else:
+                result = self._repair_lifeline_wifi()
             result = self._recover_authenticated_degraded_wifi(result)
             self._last_result = result
             error_code = str(getattr(result, "error_code", "") or "").upper()
@@ -4243,7 +4284,8 @@ class TrayApp:
                         reboot_ready=reboot_ready,
                         reboot=active(native.schedule_reboot), cancel_reboot=native.cancel_reboot,
                         network_repair=active(network_repair),
-                        standby_repair=active(standby_repair))
+                        standby_repair=active(standby_repair),
+                        wifi_only_repair=active(wifi_only_repair))
                     self._lifeline = RecoveryController(
                         data_directory() / "recovery.json", ops,
                         policy=RecoveryPolicy(
@@ -5424,9 +5466,10 @@ def main(argv=None) -> int:
     if args.startup_check is not None:
         return _startup_check(args.startup_check)
 
-    log = setup_logging(False)
     if args.guard:
+        log = setup_logging(False, guard=True)
         return run_guard(log=lambda message: log.info("[独立守护] %s", message))
+    log = setup_logging(False)
     instance = engine.claim_single_instance(log)
     if not instance.ok:
         if not args.background:

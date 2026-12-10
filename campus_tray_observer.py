@@ -540,6 +540,9 @@ class TraySnapshotSource:
         #: LKG 的接口身份签名；DHCP / 出口接口变化后旧 LKG 不可复用。
         self._lkg_signature: Tuple[Any, ...] = ()
         self._error: str = ""
+        self._last_logged_error = ""
+        self._last_error_log_at = 0.0
+        self._repeated_error_logs = 0
         self._collecting = False
         self._collect_started_at: Optional[float] = None
         self._last_request_at: Optional[float] = None
@@ -792,8 +795,17 @@ class TraySnapshotSource:
             if error:
                 self.error_count += 1
                 self._error = error
-                self._record_failure(error, self._clock())
-                self._note("三轴采集失败：%s" % error)
+                now = self._clock()
+                self._record_failure(error, now)
+                if error != self._last_logged_error or now - self._last_error_log_at >= 60:
+                    repeats = self._repeated_error_logs
+                    self._note("三轴采集失败：%s%s" % (
+                        error, "（另有 %d 次重复错误）" % repeats if repeats else ""))
+                    self._last_logged_error = error
+                    self._last_error_log_at = now
+                    self._repeated_error_logs = 0
+                else:
+                    self._repeated_error_logs += 1
                 return
             if generation != self.current_generation():
                 # 代次已变（配置/SSID/DHCP 变化或超时作废）：丢弃，不发布
@@ -819,6 +831,8 @@ class TraySnapshotSource:
             self._snapshot_at = self._clock()
             self._snapshot_generation = self.current_generation()
             self._error = ""
+            self._last_logged_error = ""
+            self._repeated_error_logs = 0
             self.consecutive_failures = 0
             self.last_failure_reason = ""
             self.last_failure_at = None

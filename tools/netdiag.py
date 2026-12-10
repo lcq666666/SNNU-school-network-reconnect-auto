@@ -119,8 +119,9 @@ _COMMANDS: Dict[str, str] = {
         "Get-DnsClientServerAddress -AddressFamily IPv4 | Select-Object "
         "InterfaceIndex,ServerAddresses | ConvertTo-Json -Depth 3 -Compress"),
     "default_routes": (
-        "Get-NetRoute -DestinationPrefix '0.0.0.0/0','::/0' -ErrorAction "
-        "SilentlyContinue | Select-Object ifIndex,InterfaceAlias,"
+        "Get-NetRoute -ErrorAction Stop | "
+        "Where-Object DestinationPrefix -in '0.0.0.0/0','::/0' | "
+        "Select-Object ifIndex,InterfaceAlias,"
         "DestinationPrefix,NextHop,RouteMetric,InterfaceMetric,Protocol,"
         "PolicyStore | ConvertTo-Json -Depth 2 -Compress"),
     "egress_v4": (
@@ -1074,10 +1075,11 @@ def _collect_health(runner: Any, *, include_routes: bool) -> DiagReport:
         replies = dict(zip(names, pool.map(query, names)))
 
     for name in required:
-        rc, output, _ = replies[name]
-        if rc != 0 and not output.strip():
-            # 读取失败不同于系统确实没有地址/路由。拒绝用错误的空数据判定掉线。
-            raise RuntimeError("网络采集查询失败：%s" % name)
+        rc, output, error = replies[name]
+        if rc != 0 and (name == "default_routes" or not output.strip()):
+            # 空结果可能合法，但失败的路由查询不能当成完整快照。
+            reason = "查询超时" if error.startswith("TimeoutExpired:") else f"退出码 {rc}"
+            raise RuntimeError(f"网络采集查询失败：{name}（{reason}）")
 
     return DiagReport(
         generated_at=datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),

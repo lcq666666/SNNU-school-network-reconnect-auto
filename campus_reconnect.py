@@ -144,13 +144,13 @@ def _prefer_ipv4() -> None:
     urllib3_connection.allowed_gai_family = lambda: socket.AF_INET
 
 
-def setup_logging(verbose: bool) -> logging.Logger:
+def setup_logging(verbose: bool, *, guard: bool = False) -> logging.Logger:
     """配置 ``campus`` logger（幂等）。
 
     日志目录不可写（只读安装目录等，见 F13/T37）时**降级**为仅控制台输出并给出
     可见告警，绝不在 UI 出现前因日志初始化失败而崩溃。
     """
-    logger = logging.getLogger("campus")
+    logger = logging.getLogger("campus_guard" if guard else "campus")
     logger.setLevel(logging.DEBUG if verbose else logging.INFO)
     # 幂等：先移除本函数此前添加的 handler，避免重复调用时堆叠（对应 T36）。
     for handler in list(logger.handlers):
@@ -165,8 +165,9 @@ def setup_logging(verbose: bool) -> logging.Logger:
     file_error = None
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
+        name = "campus_guard.log" if guard else "campus_reconnect.log"
         fh = logging.handlers.RotatingFileHandler(
-            LOG_DIR / "campus_reconnect.log", maxBytes=1_000_000, backupCount=3,
+            LOG_DIR / name, maxBytes=1_000_000, backupCount=3,
             encoding="utf-8")
         fh.setFormatter(fmt)
         fh._campus_handler = True  # type: ignore[attr-defined]

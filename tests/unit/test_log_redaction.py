@@ -63,3 +63,24 @@ def test_setup_logging_is_idempotent(tmp_path, monkeypatch):
     streams = [h for h in logger.handlers if type(h) is logging.StreamHandler]
     assert len(files) == 1
     assert len(streams) == 1
+
+
+def test_guard_can_keep_logging_when_assistant_rolls_over(tmp_path, monkeypatch):
+    monkeypatch.setattr(campus_reconnect, "LOG_DIR", tmp_path)
+    assistant = campus_reconnect.setup_logging(False)
+    guard = campus_reconnect.setup_logging(False, guard=True)
+    try:
+        assistant_file = next(h for h in assistant.handlers if isinstance(h, RotatingFileHandler))
+        assistant_file.maxBytes = 150
+        guard.info("guard still running")
+        assistant.info("before rollover")
+        assistant.info("new entry %s", "x" * 150)
+        assert "before rollover" in (tmp_path / "campus_reconnect.log.1").read_text(encoding="utf-8")
+        assert "new entry" in (tmp_path / "campus_reconnect.log").read_text(encoding="utf-8")
+        assert "guard still running" in (tmp_path / "campus_guard.log").read_text(encoding="utf-8")
+    finally:
+        for logger in (assistant, guard):
+            for handler in list(logger.handlers):
+                if getattr(handler, "_campus_handler", False):
+                    logger.removeHandler(handler)
+                    handler.close()

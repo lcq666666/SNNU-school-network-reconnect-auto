@@ -32,6 +32,7 @@ class RecoveryOps:
     # isolated to layer two.
     network_repair: Callable | None = None
     standby_repair: Callable | None = None
+    wifi_only_repair: Callable | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,8 @@ class RecoveryController:
         self.last_network = None
         self.last_uu = None
         self._reboot_at = None
+        self._wifi_only_since = None
+        self._next_wifi_only = 0.0
         self.lock = threading.RLock()
 
     def save(self):
@@ -133,11 +136,14 @@ class RecoveryController:
                 self.ops.standby_repair()
             except Exception as exc:
                 self.log("备用链路维护未完成（%s），下轮继续检查" % type(exc).__name__)
+        if network is not None:
+            self._wifi_only_since = None
         if network is None:
             if self.state["outage_at"] is not None:
                 self.state.update(stage="healthy", outage_at=None, next_action=0)
                 self.save()
             self.detail = "网络状态采集失败，等待复核"
+            self._try_wifi_only_repair(now)
             return
         if network is True and uu is None:
             if self.state["outage_at"] is not None:
@@ -275,7 +281,33 @@ class RecoveryController:
             self.save()
             raise
 
+    def _try_wifi_only_repair(self, now):
+        if self.ops.wifi_only_repair is None:
+            return
+        if self._wifi_only_since is None:
+            self._wifi_only_since = now
+        if (now < self._wifi_only_since + self.policy.confirmation_delay
+                or now < self._next_wifi_only):
+            return
+        delay = self.policy.repair_retry_delay
+        try:
+            detail = self.ops.wifi_only_repair()
+            if detail:
+                self.detail = detail
+                self.log(detail)
+        except RepairDeferred as exc:
+            delay = self.policy.transient_repair_retry_delay
+            self.detail = str(exc)
+            self.log(self.detail)
+        except Exception as exc:
+            self.log("校园 Wi-Fi 独立恢复失败（%s）" % type(exc).__name__)
+        self._next_wifi_only = max(now, self.clock()) + delay
+
     def _repair(self, now):
+        if now < self._next_wifi_only:
+            self.state["next_action"] = self._next_wifi_only
+            self.save()
+            return None
         change_proxy = self.policy.manage_system_proxy
         self.log("第二层恢复：校园网重连和认证")
         if change_proxy:
@@ -297,6 +329,7 @@ class RecoveryController:
             if change_proxy:
                 self.recover_proxy()
         self.state["next_action"] = max(now, self.clock()) + delay
+        self._next_wifi_only = self.state["next_action"]
         self.save()
         return ok
 
