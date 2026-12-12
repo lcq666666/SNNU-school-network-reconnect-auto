@@ -152,6 +152,9 @@ def register_task(executable: Path | None = None, *, run: Callable = _task_run,
                        ("DisallowStartIfOnBatteries", "false"),
                        ("StopIfGoingOnBatteries", "false"), ("ExecutionTimeLimit", "PT0S")):
         ET.SubElement(settings, key).text = value
+    restart = ET.SubElement(settings, "RestartOnFailure")
+    ET.SubElement(restart, "Interval").text = "PT1M"
+    ET.SubElement(restart, "Count").text = "3"
     action = ET.SubElement(ET.SubElement(task, "Actions", Context="CurrentUser"), "Exec")
     ET.SubElement(action, "Command").text = command[0]
     ET.SubElement(action, "Arguments").text = subprocess.list2cmdline(command[1:])
@@ -167,6 +170,9 @@ def register_task(executable: Path | None = None, *, run: Callable = _task_run,
     if check.returncode != 0:
         return GuardStatus(False, "verify_failed", "任务计划已提交，但回查失败（退出码 %s）"
                            % check.returncode)
+    started = run(["schtasks.exe", "/Run", "/TN", task_name])
+    if started.returncode != 0:
+        return GuardStatus(False, "start_failed", "已注册独立守护，但未能立即启动")
     return GuardStatus(True, "registered", "独立任务计划守护已启用")
 
 
@@ -223,12 +229,12 @@ class GuardSupervisor:
                     and not self.retire(record)):
                 return GuardStatus(False, "previous_instance_unconfirmed",
                                    "旧助手进程尚未确认退出", len(self.restarts))
+            self.restarts.append(now)
             self.launch()
         except Exception as exc:  # guard must keep running after a failed launch
             self.log("守护拉起主程序失败（%s）" % type(exc).__name__)
             return GuardStatus(False, "launch_failed", "主程序拉起失败（%s）" % type(exc).__name__,
                                len(self.restarts))
-        self.restarts.append(now)
         self.log("守护已拉起主程序（第 %d 次）" % len(self.restarts))
         return GuardStatus(True, "launched", "已拉起主程序，等待心跳恢复", len(self.restarts))
 

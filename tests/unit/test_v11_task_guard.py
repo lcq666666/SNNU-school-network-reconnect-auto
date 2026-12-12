@@ -75,6 +75,8 @@ def test_task_registration_is_per_user_and_reports_failure(monkeypatch):
             assert root.findtext(".//{*}RunLevel") == "LeastPrivilege"
             assert root.findtext(".//{*}LogonType") == "InteractiveToken"
             assert root.findtext(".//{*}ExecutionTimeLimit") == "PT0S"
+            assert root.findtext(".//{*}RestartOnFailure/{*}Interval") == "PT1M"
+            assert root.findtext(".//{*}RestartOnFailure/{*}Count") == "3"
             assert root.findtext(".//{*}LogonTrigger/{*}UserId") == "S-1-5-21-42"
             assert root.findtext(".//{*}Arguments") == "--guard"
         return Result()
@@ -87,6 +89,7 @@ def test_task_registration_is_per_user_and_reports_failure(monkeypatch):
     assert calls[1][:4] == ["schtasks.exe", "/Create", "/TN", guard.TASK_NAME]
     assert "/XML" in calls[1]
     assert calls[2][:4] == ["schtasks.exe", "/Query", "/TN", guard.TASK_NAME]
+    assert calls[3] == ["schtasks.exe", "/Run", "/TN", guard.TASK_NAME]
 
 
 def test_stale_supervisor_waits_if_previous_instance_cannot_be_replaced(tmp_path):
@@ -98,3 +101,23 @@ def test_stale_supervisor_waits_if_previous_instance_cannot_be_replaced(tmp_path
         retire=lambda record: calls.append(record["pid"]) or False)
     assert supervisor.check_once().action == "previous_instance_unconfirmed"
     assert calls == [123]
+
+
+
+def test_failed_launch_respects_restart_limit_and_retries_after_window(tmp_path):
+    attempts = []
+    clock = [100.0]
+
+    def launch():
+        attempts.append(clock[0])
+        raise PermissionError("blocked")
+
+    supervisor = guard.GuardSupervisor(
+        launch, heartbeat=tmp_path / guard.HEARTBEAT_FILE,
+        clock=lambda: clock[0], max_restarts=2, restart_window=60)
+    assert supervisor.check_once().action == "launch_failed"
+    assert supervisor.check_once().action == "launch_failed"
+    assert supervisor.check_once().action == "restart_limited"
+    clock[0] = 160.0
+    assert supervisor.check_once().action == "launch_failed"
+    assert attempts == [100.0, 100.0, 160.0]

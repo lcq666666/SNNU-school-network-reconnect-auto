@@ -1,6 +1,6 @@
 ﻿; CampusReconnect standard per-user Windows installer.
 #ifndef MyAppVersion
-  #define MyAppVersion "0.11.8"
+  #define MyAppVersion "0.11.9"
 #endif
 
 #define MyAppName "校园网自动重连助手"
@@ -48,7 +48,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; \
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--background --installed-launch"; \
-    Description: "启动校园网自动重连助手"; Flags: nowait postinstall; AfterInstall: RestartPreviousGuard
+    Description: "启动校园网自动重连助手"; Flags: nowait postinstall
 
 [Code]
 var
