@@ -78,6 +78,7 @@ def test_task_registration_is_per_user_and_reports_failure(monkeypatch):
             assert root.findtext(".//{*}RestartOnFailure/{*}Interval") == "PT1M"
             assert root.findtext(".//{*}RestartOnFailure/{*}Count") == "3"
             assert root.findtext(".//{*}LogonTrigger/{*}UserId") == "S-1-5-21-42"
+            assert root.findtext(".//{*}LogonTrigger/{*}Repetition/{*}Interval") == "PT5M"
             assert root.findtext(".//{*}Arguments") == "--guard"
         return Result()
 

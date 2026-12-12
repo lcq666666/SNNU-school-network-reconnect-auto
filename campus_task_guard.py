@@ -142,6 +142,10 @@ def register_task(executable: Path | None = None, *, run: Callable = _task_run,
     task = ET.Element("Task", xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task",
                       version="1.2")
     trigger = ET.SubElement(ET.SubElement(task, "Triggers"), "LogonTrigger")
+    # Some scheduler failures are not retried after an on-demand start.
+    # Repeating the logon trigger also recovers a stopped guard in that session.
+    repetition = ET.SubElement(trigger, "Repetition")
+    ET.SubElement(repetition, "Interval").text = "PT5M"
     principal = ET.SubElement(ET.SubElement(task, "Principals"), "Principal", id="CurrentUser")
     ET.SubElement(trigger, "UserId").text = sid.group()
     ET.SubElement(principal, "UserId").text = sid.group()
