@@ -313,6 +313,11 @@ class RecoveryController:
             try:
                 action = self.ops.network_repair or self.ops.repair
                 result = action()
+                if isinstance(result, RepairResult):
+                    self.detail = result.detail
+                    self.state["next_action"] = now + self.policy.repair_retry_delay
+                    self.save()
+                    return
                 if result is not None:
                     _ok, self.detail = result
             except Exception as exc:
