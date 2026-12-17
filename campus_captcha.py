@@ -174,7 +174,8 @@ def login_with_captcha(session, page_body, page_url, payload, headers,
                 if content_type and not content_type.startswith("image/"):
                     raise ValueError("验证码响应格式异常")
                 failure = "验证码图片识别失败"
-                digits = recognize(image.content)
+                from campus_recovery_deadline import bounded_ocr
+                digits = bounded_ocr(recognize, image.content)
             finally:
                 image.close()
             values = dict(hidden)

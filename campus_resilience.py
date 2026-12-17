@@ -12,6 +12,15 @@ from campus_core import RepairResult
 from campus_install import atomic_json
 
 
+def read_device_limit(path, *, clock=time.time, monotonic=time.monotonic):
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        remaining = min(900.0, max(0.0, float(stored["retry_at"]) - clock()))
+    except (OSError, ValueError, TypeError, KeyError):
+        return 0.0
+    return monotonic() + remaining
+
+
 class CampusRecoveryWindow:
     """One 45-second allowance shared by all SNNU recovery steps."""
 
@@ -122,6 +131,7 @@ class RecoveryPolicy:
     manage_system_proxy: bool = True
     reboot_countdown: float = 0.0
     transient_repair_retry_delay: float = 15.0
+    failure_samples: int = 1
 
 
 class RecoveryController:
@@ -150,6 +160,7 @@ class RecoveryController:
         self._wifi_only_since = None
         self._next_wifi_only = 0.0
         self._next_degraded_check = None
+        self._failure_samples = 0
         self.lock = threading.RLock()
 
     def save(self):
@@ -207,11 +218,16 @@ class RecoveryController:
             except Exception as exc:
                 self.log("备用链路维护未完成（%s），下轮继续检查" % type(exc).__name__)
         if network is not False:
+            self._failure_samples = 0
+        else:
+            self._failure_samples += 1
+        if network is True:
             self._next_degraded_check = None
         if network is not None:
             self._wifi_only_since = None
         if network is None:
-            if self.state["outage_at"] is not None:
+            if self.state["outage_at"] is not None and (
+                    self.policy.failure_samples <= 1 or self.state["stage"] == "confirming"):
                 self.state.update(stage="healthy", outage_at=None, next_action=0)
                 self.save()
             self.detail = "网络状态采集失败，等待复核"
@@ -295,6 +311,8 @@ class RecoveryController:
                               next_action=now + self.policy.confirmation_delay)
             self.save()
         self.detail = "网络或 UU 连接未恢复，阶段 %s" % self.state["stage"]
+        if self._failure_samples < self.policy.failure_samples:
+            return
         if now < self.state["next_action"]:
             if (self.state["stage"] == "network_repair" and self.ops.recheck_degraded
                     and self._next_degraded_check is not None and now >= self._next_degraded_check):

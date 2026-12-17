@@ -277,6 +277,7 @@ DEFAULT_CONFIG = {
     "lifeline_reboot_enabled": False,
     "standby_session_reset_enabled": True,
     "backup_wifi_profiles": [],
+    "backup_wifi_disabled": [],
     "allow_manual_proxy_recovery": False,
     "lock_after_autologon": True,
     "autologon_prompted": False,
@@ -598,6 +599,8 @@ def load_config() -> dict:
     cfg[key] = raw.get(key, DEFAULT_CONFIG[key]) is True
     from campus_saved_wifi import clean_order
     cfg["backup_wifi_profiles"] = clean_order(raw.get("backup_wifi_profiles"))
+    cfg["backup_wifi_disabled"] = [name for name in clean_order(raw.get("backup_wifi_disabled"))
+                                   if name in cfg["backup_wifi_profiles"]]
     cfg["allow_manual_proxy_recovery"] = raw.get("allow_manual_proxy_recovery") is True
     if not result.ok:
         logger = logging.getLogger("campus")
@@ -3028,6 +3031,9 @@ class TrayApp:
             # 手动/强制重连已完成一次认证 → 登记**认证冷却**；但**不**推迟探测（P2）。
             self._timers.note_auth(time.monotonic(), self._cooldown())
             return time.monotonic() + self._interval()
+        if kind == "test_saved_wifi":
+            self._test_saved_wifi(cmd[1])
+            return time.monotonic()
         if kind == "probe":
             return self._probe_tick(next_probe)
         if kind == "detect":
@@ -3813,6 +3819,9 @@ class TrayApp:
         from tools.netdiag import PowerShellRunner
 
         cfg = self.get_config()
+        from campus_resilience import read_device_limit
+        if self.get_config().get("lifeline_enabled") and not hasattr(self, "_device_limit_retry_at"):
+            self._device_limit_retry_at = read_device_limit(data_directory() / "device-limit.json")
         if time.monotonic() < getattr(self, "_device_limit_retry_at", 0):
             detail = "Portal 报告在线设备数已达上限，等待设备名额释放"
             return BackupLinkResult(error=E_AUTH_DEVICE_LIMIT, detail=detail,
@@ -3843,6 +3852,11 @@ class TrayApp:
             result = link.run()
         if getattr(getattr(result, "repair", None), "error_code", None) == E_AUTH_DEVICE_LIMIT:
             self._device_limit_retry_at = time.monotonic() + 900
+            from campus_install import atomic_json
+            try:
+                atomic_json(data_directory() / "device-limit.json", {"retry_at": time.time() + 900})
+            except OSError:
+                self.log.warning("设备数限制等待时间未能写入，继续使用本次运行内的等待时间")
         if result.ok:
             from campus_session_reset import finish_interrupted_login
             try:
@@ -4182,6 +4196,7 @@ class TrayApp:
         from types import SimpleNamespace
 
         from campus_network import NetworkObserver, resolve_roles, _interface_dns
+        from campus_saved_wifi import enabled_profiles
         from campus_resilience import LifelineRoutePolicy
         from campus_route_guard import RouteJournal
         from tools import netdiag
@@ -4233,7 +4248,7 @@ class TrayApp:
                 ssid, _state = wifi_state(adapter.name)
                 cfg = self.get_config()
                 if ssid != (cfg.get("ssid") or "SNNU").strip():
-                    profiles = cfg.get("backup_wifi_profiles") or []
+                    profiles = enabled_profiles(cfg)
                     current = next((item for item in engine.wifi_interfaces()
                                     if item.name == adapter.name and item.ssid == ssid), None)
                     if current is None or current.profile not in profiles:
@@ -4256,10 +4271,70 @@ class TrayApp:
                              precheck=recheck, postcheck=check_public)
         return result.ok
 
+    def _test_saved_wifi(self, name):
+        from campus_network import NetworkObserver, _interface_dns
+        from campus_recovery_deadline import campus_deadline
+        from campus_saved_wifi import saved_wifi, visible_wifi, wifi_candidates
+        from tools import netdiag
+
+        if self._repair_busy.is_set() or self._cancelled():
+            self.notify("备用 Wi-Fi 测试", "正在执行其他网络操作，请稍后测试。")
+            return
+        self._repair_busy.set()
+        original = None
+        connected = False
+        restored = True
+        result = "没有可还原的当前无线连接"
+        try:
+            cfg = self.get_config()
+            active = [item for item in engine.wifi_interfaces()
+                      if item.connected and item.profile and item.ssid
+                      and (not cfg.get("interface") or cfg["interface"] == item.name)]
+            if len(active) != 1:
+                return
+            original = active[0]
+            iface = original.name
+            profiles = saved_wifi(engine._run_console, iface)
+            visible = visible_wifi(engine._run_console, iface)
+            target = (cfg.get("ssid") or "SNNU").strip()
+            item = next(wifi_candidates([name], profiles or [], visible,
+                                        engine._run_console, iface, target), None)
+            result = "备用 Wi-Fi 当前不可用"
+            if item is None or self._cancelled():
+                return
+            with campus_deadline(time.monotonic() + 20):
+                connected = original.ssid != item.ssid
+                if connected and not wifi_reconnect(
+                        item.ssid, self.log, profile=item.profile, interface=iface, timeout=12,
+                        wait=lambda: (wifi_state(iface)[0] == item.ssid and engine._ipv4_ready(iface))):
+                    return
+                report = NetworkObserver(netdiag.PowerShellRunner(timeout=5)).observe_wifi_binding()
+                adapter = next((nic for nic in report.adapters if nic.name == iface
+                                and nic.media == "wifi" and nic.virtual is False), None)
+                if adapter and wifi_state(iface)[0] == item.ssid:
+                    request = engine.PathVerificationRequest(
+                        "wifi", adapter.if_index, engine._wifi_source_ip(report, adapter.if_index) or "",
+                        interface_alias=iface, dns_servers=tuple(_interface_dns(report, adapter.if_index)))
+                    if self._build_path_verifier().verify(request).allows_recovery:
+                        result = "备用 Wi-Fi 公网验证通过"
+        except (OSError, RuntimeError, ValueError):
+            result = "未能验证备用 Wi-Fi 公网"
+        finally:
+            try:
+                if original is not None and connected and wifi_state(original.name)[0] != original.ssid:
+                    restored = wifi_reconnect(
+                        original.ssid, self.log, profile=original.profile, interface=original.name,
+                        timeout=10, wait=lambda: (wifi_state(original.name)[0] == original.ssid
+                                                  and engine._ipv4_ready(original.name)))
+                    self.snapshot_source().invalidate("备用 Wi-Fi 手动测试结束")
+            finally:
+                self._repair_busy.clear()
+                self.notify("备用 Wi-Fi 测试", result if restored else result + "，原连接未能还原")
+
     def _try_backup_wifi(self):
         from campus_network import NetworkObserver, resolve_roles, _interface_dns
         from campus_recovery_deadline import CampusDeadlineExpired, campus_deadline
-        from campus_saved_wifi import saved_wifi, visible_wifi, wifi_candidates
+        from campus_saved_wifi import enabled_profiles, saved_wifi, visible_wifi, wifi_candidates
         from tools import netdiag
 
         def enabled():
@@ -4268,7 +4343,7 @@ class TrayApp:
                         and cfg.get("lifeline_enabled") and not self._cancelled())
 
         cfg = self.get_config()
-        order = cfg.get("backup_wifi_profiles") or []
+        order = enabled_profiles(cfg)
         if not order or not enabled() or time.monotonic() < getattr(self, "_backup_retry_at", 0):
             return False
         self._backup_retry_at = time.monotonic() + 30
@@ -4294,7 +4369,7 @@ class TrayApp:
         target = (cfg.get("ssid") or "SNNU").strip()
 
         for item in wifi_candidates(order, profiles, visible, engine._run_console, iface, target):
-            if not enabled() or item.profile not in self.get_config().get("backup_wifi_profiles", []):
+            if not enabled() or item.profile not in enabled_profiles(self.get_config()):
                 return False
             try:
                 with campus_deadline(time.monotonic() + 20):
@@ -4436,6 +4511,9 @@ class TrayApp:
                 self.get_config().get("recovery_probe_interval", 10))))
         except (TypeError, ValueError):
             interval = 10
+        recovering = getattr(self, "_lifeline", None)
+        if recovering is not None and recovering.last_network is False:
+            interval = min(interval, 5)
         self._lifeline_next = now + interval
         self._lifeline_busy.set()
         self._repair_busy.set()
@@ -4469,9 +4547,12 @@ class TrayApp:
                         result = action(*args)
                 except (RepairDeferred, CampusDeadlineExpired) as exc:
                     if window.exhausted:
-                        fallback()
+                        self.log.info("[在线守护] SNNU 45 秒窗口已结束，检查备用网络")
+                        if fallback():
+                            window.clear()
                     raise RepairDeferred(str(exc)) from exc
                 if (isinstance(result, RepairResult) and result.needs_user) or window.exhausted:
+                    self.log.info("[在线守护] SNNU 无法继续本轮恢复，检查备用网络")
                     if fallback():
                         window.clear()
                 return result
@@ -4486,6 +4567,9 @@ class TrayApp:
         def network_ok():
             nonlocal wifi_only_needed
             wifi_only_needed = False
+            if window.exhausted and fallback():
+                window.clear()
+                return True
             # Lifeline health must use the same interface-scoped verifier as
             # the dual-path recovery flow.  The old unbound probe could fail
             # on one public hostname (or use the wrong default route) and then
@@ -4521,9 +4605,6 @@ class TrayApp:
                     self, online, verified, failed))
             if online is True:
                 window.clear()
-            elif window.exhausted and fallback():
-                window.clear()
-                return True
             return online
 
         def wifi_only_repair():
@@ -4681,8 +4762,10 @@ class TrayApp:
                         data_directory() / "recovery.json", ops,
                         policy=RecoveryPolicy(
                             # The first failed probe already counts towards the threshold.
-                            confirmation_delay=float(interval * max(1, int(
+                            confirmation_delay=float(min(interval, 5) * max(0, int(
                                 self.get_config().get("recovery_failure_threshold", 3)) - 1)),
+                            failure_samples=max(1, int(
+                                self.get_config().get("recovery_failure_threshold", 3))),
                             network_repair_delay=5.0,
                             repair_retry_delay=float(max(180, min(3600, int(
                                 self.get_config().get("auth_retry_cooldown", 300))))),
@@ -5302,8 +5385,18 @@ class TrayApp:
         priority = Listbox(panel, height=8, selectmode=SINGLE, exportselection=False)
         saved.grid(row=3, column=0, sticky="ew", padx=(0, 8))
         priority.grid(row=3, column=1, sticky="ew")
-        for name in self.get_config().get("backup_wifi_profiles", []):
-            priority.insert(END, name)
+        cfg_now = self.get_config()
+        order = list(cfg_now.get("backup_wifi_profiles", []))
+        disabled = set(cfg_now.get("backup_wifi_disabled", []))
+
+        def redraw(selected=None):
+            priority.delete(0, END)
+            for name in order:
+                priority.insert(END, ("已停用  " if name in disabled else "") + name)
+            if selected is not None and 0 <= selected < len(order):
+                priority.selection_set(selected)
+
+        redraw()
         status = ttk.Label(panel, text="")
         status.grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))
 
@@ -5330,12 +5423,11 @@ class TrayApp:
             threading.Thread(target=read, daemon=True, name="campus-wifi-profiles").start()
 
         def add():
-            order = set(priority.get(0, END))
             for index in saved.curselection():
                 name = saved.get(index)
                 if name not in order:
-                    priority.insert(END, name)
-                    order.add(name)
+                    order.append(name)
+            redraw()
 
         drag = [None]
 
@@ -5348,31 +5440,51 @@ class TrayApp:
                 return
             new = priority.nearest(event.y)
             if new != old:
-                name = priority.get(old)
-                priority.delete(old)
-                priority.insert(new, name)
-                priority.selection_clear(0, END)
-                priority.selection_set(new)
+                order.insert(new, order.pop(old))
+                redraw(new)
                 drag[0] = new
 
         def remove():
             for index in reversed(priority.curselection()):
-                priority.delete(index)
+                disabled.discard(order.pop(index))
+            redraw()
+
+        def toggle():
+            if priority.curselection():
+                index = priority.curselection()[0]
+                name = order[index]
+                if name in disabled:
+                    disabled.remove(name)
+                else:
+                    disabled.add(name)
+                redraw(index)
+
+        def test():
+            if not priority.curselection():
+                return
+            name = order[priority.curselection()[0]]
+            if messagebox.askyesno("测试备用 Wi-Fi",
+                                   "测试会短暂切换无线连接并尝试还原。远控可能中断。继续？",
+                                   parent=panel):
+                self._commands.put(("test_saved_wifi", name))
+                status.configure(text="测试结果将通过通知显示。")
 
         def save():
             cfg = self.get_config()
-            order = list(priority.get(0, END))
-            if not save_config(dict(cfg, backup_wifi_profiles=order)):
+            changes = {"backup_wifi_profiles": list(order),
+                       "backup_wifi_disabled": [name for name in order if name in disabled]}
+            if not save_config(dict(cfg, **changes)):
                 messagebox.showerror("保存失败", "备用网络配置未写入。", parent=panel)
                 return
-            self.update_config({"backup_wifi_profiles": order})
+            self.update_config(changes)
             status.configure(text="备用网络顺序已保存。")
 
         priority.bind("<Button-1>", begin, add="+")
         priority.bind("<B1-Motion>", move)
         buttons = ttk.Frame(panel)
         buttons.grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        for text, command in (("刷新", refresh), ("加入备用", add), ("移除", remove), ("保存顺序", save)):
+        for text, command in (("刷新", refresh), ("加入备用", add), ("移除", remove),
+                              ("启用或停用", toggle), ("立即测试", test), ("保存顺序", save)):
             ttk.Button(buttons, text=text, command=command).pack(side="left", padx=(0, 4))
         refresh()
 

@@ -85,6 +85,14 @@ def fake_remote_ops() -> FakeRemoteOps:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_guard_heartbeat(monkeypatch, tmp_path):
+    """Source-level tray tests must not publish a heartbeat to the installed app."""
+    import campus_task_guard
+
+    monkeypatch.setattr(campus_task_guard, "data_directory", lambda: tmp_path)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_campus_logger():
     """每个用例前后隔离 ``campus`` logger 的 handler，避免跨用例污染。"""
     logger = logging.getLogger("campus")

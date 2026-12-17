@@ -2,6 +2,8 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 import time
+from queue import Empty, Queue
+from threading import Lock, Thread
 
 
 class CampusDeadlineExpired(TimeoutError):
@@ -45,3 +47,39 @@ def bounded_wait(wait, seconds):
     except CampusDeadlineExpired:
         return True
     return wait(duration)
+
+
+_ocr_worker = Lock()
+
+
+def bounded_ocr(recognize, image):
+    """Only the pure image computation may continue after the caller times out."""
+    remaining = seconds_left()
+    if remaining is None:
+        return recognize(image)
+    timeout = operation_timeout(remaining)
+    if not _ocr_worker.acquire(blocking=False):
+        raise CampusDeadlineExpired("上一轮验证码识别仍在结束")
+    output = Queue(maxsize=1)
+
+    def compute():
+        try:
+            output.put((True, recognize(image)))
+        except Exception as exc:
+            output.put((False, exc))
+        finally:
+            _ocr_worker.release()
+
+    try:
+        Thread(target=compute, daemon=True, name="campus-captcha-ocr").start()
+    except Exception:
+        _ocr_worker.release()
+        raise
+    try:
+        ok, value = output.get(timeout=timeout)
+    except Empty as exc:
+        raise CampusDeadlineExpired("验证码识别未能在恢复时限内完成") from exc
+    operation_timeout(1)
+    if not ok:
+        raise value
+    return value

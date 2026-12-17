@@ -44,3 +44,29 @@ def test_portal_request_does_not_start_after_deadline(monkeypatch):
             session.post("http://example.invalid")
     assert seen[0].total == 2
     assert len(seen) == 1
+
+
+def test_three_reliable_samples_are_required_for_auth(tmp_path):
+    from dataclasses import replace
+    from tests.unit.test_v11_recovery_policy import make_controller
+
+    controller, calls, settings = make_controller(tmp_path)
+    controller.policy = replace(controller.policy, confirmation_delay=0, failure_samples=3)
+    controller.tick(1000)
+    settings["online"] = None
+    controller.tick(1001)
+    settings["online"] = False
+    controller.tick(1002)
+    controller.tick(1003)
+    assert not calls
+    controller.tick(1004)
+    assert calls == ["repair"]
+
+
+def test_device_limit_is_retained_but_bounded_on_restart(tmp_path):
+    from campus_resilience import read_device_limit
+    path = tmp_path / "device-limit.json"
+    path.write_text('{"retry_at": 1800}', encoding="utf8")
+    assert read_device_limit(path, clock=lambda: 1500, monotonic=lambda: 20) == 320
+    assert read_device_limit(path, clock=lambda: 2000, monotonic=lambda: 20) == 20
+    assert read_device_limit(path, clock=lambda: 0, monotonic=lambda: 20) == 920

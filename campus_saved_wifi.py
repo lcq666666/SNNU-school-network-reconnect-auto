@@ -21,6 +21,12 @@ def clean_order(value):
     return list(dict.fromkeys(name for name in names if name and len(name) <= 256))
 
 
+def enabled_profiles(cfg):
+    disabled = set(cfg.get("backup_wifi_disabled") or ())
+    return [name for name in clean_order(cfg.get("backup_wifi_profiles"))
+            if name not in disabled]
+
+
 def saved_wifi(run, interface=None):
     args = ["netsh", "wlan", "show", "profiles"]
     if interface:

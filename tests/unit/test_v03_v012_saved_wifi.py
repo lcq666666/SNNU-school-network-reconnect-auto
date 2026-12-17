@@ -45,3 +45,10 @@ def test_active_remote_blocks_wireless_failback(monkeypatch):
              _cancelled=lambda: False, remote=NS(status=lambda: status))
     tray.TrayApp._maybe_return_to_campus_wifi(app)
     no_switch.assert_not_called()
+
+
+def test_disabled_network_preserves_order_but_does_not_join():
+    from campus_saved_wifi import enabled_profiles
+    cfg = {"backup_wifi_profiles": ["Phone", "Lab", "Travel"], "backup_wifi_disabled": ["Lab"]}
+    assert enabled_profiles(cfg) == ["Phone", "Travel"]
+    assert cfg["backup_wifi_profiles"] == ["Phone", "Lab", "Travel"]
