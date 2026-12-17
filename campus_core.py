@@ -54,7 +54,7 @@ __all__ = [
 # 版本与取值范围
 # --------------------------------------------------------------------------- #
 #: 应用版本（唯一来源；``pyproject.toml`` 与打包版本资源均应与之一致，F22）。
-__version__ = "0.11.10"
+__version__ = "0.11.11"
 
 SCHEMA_VERSION = 1
 
@@ -305,6 +305,8 @@ class RepairResult:
     detail: str = ""
     #: 是否复用已有会话（``True`` 表示本次**未**验证新凭据，F06）。
     already_authenticated: bool = False
+    # Only affirmative evidence of a read-only check permits a short retry.
+    no_login_sent: bool = False
 
     @property
     def ok(self) -> bool:
@@ -730,7 +732,7 @@ def validate_config(raw: Any) -> ConfigLoadResult:
         "v06_auto_prompted", "clash_heal_enabled", "uu_escalation_enabled",
         "update_check_enabled", "update_notified_tag", "update_dismissed_tag",
         "lifeline_enabled", "lifeline_reboot_enabled", "lock_after_autologon",
-        "automatic_proxy_enabled", "standby_session_reset_enabled",
+        "automatic_proxy_enabled", "standby_session_reset_enabled", "autologon_prompted",
     }
     unknown_keys = tuple(sorted(k for k in raw if k not in known))
     for key in unknown_keys:
@@ -836,7 +838,7 @@ class LoginOutcome(tuple):
 
     def __new__(cls, ok: bool, detail: str, status: Optional["PortalStatus"] = None,
                 error_code: Optional[str] = None,
-                already_authenticated: bool = False) -> "LoginOutcome":
+                already_authenticated: bool = False, no_login_sent: bool = False) -> "LoginOutcome":
         obj = super().__new__(cls, (bool(ok), str(detail)))
         obj.ok = bool(ok)
         obj.detail = str(detail)
@@ -844,6 +846,7 @@ class LoginOutcome(tuple):
             PortalStatus.ONLINE if ok else PortalStatus.AUTH_REQUIRED)
         obj.error_code = error_code
         obj.already_authenticated = bool(already_authenticated)
+        obj.no_login_sent = bool(no_login_sent or already_authenticated)
         return obj
 
     def __repr__(self) -> str:  # pragma: no cover - 便于调试，不含秘密
@@ -1138,7 +1141,10 @@ def repair_service(session: Any, options: RepairOptions, clock: Callable[[], flo
     log = log or logging.getLogger("campus")
     start = clock()
 
+    no_login_sent = True
+
     def _result(**kw: Any) -> RepairResult:
+        kw.setdefault("no_login_sent", no_login_sent)
         kw.setdefault("elapsed", clock() - start)
         return RepairResult(**kw)
 
@@ -1241,7 +1247,8 @@ def repair_service(session: Any, options: RepairOptions, clock: Callable[[], flo
     else:
         account_to_send = account
 
-    # 6) 认证
+    # A timeout inside the login adapter may happen after POST.
+    no_login_sent = False
     try:
         outcome = _as_login_outcome(adapters.login(
             session, account_to_send, password, options.operator, port, log))
@@ -1249,6 +1256,7 @@ def repair_service(session: Any, options: RepairOptions, clock: Callable[[], flo
         return _result(port=port, error_code=E_PORTAL_STRUCTURE_UNKNOWN,
                        retryable=True, status=PortalStatus.SUSPECT,
                        detail="认证请求异常：%s" % type(exc).__name__)
+    no_login_sent = outcome.no_login_sent
     if not outcome.ok:
         retryable = outcome.status is not PortalStatus.NEEDS_USER
         return _result(port=port, network_ok=False, auth_ok=False,
@@ -1284,4 +1292,5 @@ def repair_service(session: Any, options: RepairOptions, clock: Callable[[], flo
     return _result(port=port, network_ok=False, auth_ok=True,
                    error_code=E_PROBE_UNRELIABLE, retryable=True,
                    status=PortalStatus.AUTHENTICATED_DEGRADED,
+                   already_authenticated=outcome.already_authenticated,
                    detail="Portal 已在线但公网探测仍未通过（可能是探测地址受限或 DNS 问题）")

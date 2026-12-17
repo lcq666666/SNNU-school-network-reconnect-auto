@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from campus_core import RepairResult
 from campus_install import atomic_json
 
 
@@ -228,7 +229,14 @@ class RecoveryController:
             if (self.state["stage"] == "network_repair" and self.ops.recheck_degraded
                     and self._next_degraded_check is not None and now >= self._next_degraded_check):
                 self._next_degraded_check = now + 30
-                self.ops.recheck_degraded()
+                renewed = self.ops.recheck_degraded()
+                if isinstance(renewed, RepairResult) and not renewed.no_login_sent:
+                    # A verified session reset can submit a new login. Restart
+                    # the POST budget from that attempt, not the earlier check.
+                    self._next_degraded_check = None
+                    self._next_wifi_only = max(now, self.clock()) + self.policy.repair_retry_delay
+                    self.state["next_action"] = self._next_wifi_only
+                    self.save()
             return
         stage = self.state["stage"]
         if stage == "confirming":
@@ -238,9 +246,19 @@ class RecoveryController:
             self.log("第一层恢复：只尝试常规网络修复，不重启 UU")
             try:
                 action = self.ops.network_repair or self.ops.repair
-                _ok, self.detail = action()
+                result = action()
+                if result is not None:
+                    _ok, self.detail = result
             except Exception as exc:
                 self.log("常规网络修复未完成（%s），等待第二层复核" % type(exc).__name__)
+            else:
+                if result is None and self.ops.network_repair is not None:
+                    # Confirmed outage but Wi-Fi and DHCP are already ready.
+                    self.log("无线已关联且地址有效，直接检查校园认证")
+                    self.state["next_action"] = now + self.policy.repair_retry_delay
+                    self.save()
+                    self._repair(now)
+                    return
             self.state["next_action"] = max(now, self.clock()) + self.policy.network_repair_delay
             self.save()
             return
@@ -294,6 +312,17 @@ class RecoveryController:
             self.save()
             raise
 
+    def _repair_delay(self, result):
+        """Only read-only outcomes get a shorter retry than an actual login."""
+        normal = self.policy.repair_retry_delay
+        if (not result.no_login_sent or result.needs_user or not result.retryable):
+            return normal
+        if result.network_ok is True:
+            return 0.0
+        if result.already_authenticated:
+            return min(normal, 30.0)
+        return min(normal, self.policy.transient_repair_retry_delay)
+
     def _try_wifi_only_repair(self, now):
         if self.ops.wifi_only_repair is None:
             return
@@ -304,10 +333,16 @@ class RecoveryController:
             return
         delay = self.policy.repair_retry_delay
         try:
-            detail = self.ops.wifi_only_repair()
-            if not detail:
+            outcome = self.ops.wifi_only_repair()
+            if not outcome:
                 # No action (e.g. working fallback sites) consumes no auth budget.
                 return
+            if isinstance(outcome, RepairResult):
+                delay = self._repair_delay(outcome)
+                detail = "校园 Wi-Fi 独立检查（公网=%s，错误码=%s，下次检查间隔=%g 秒）" % (
+                    "通过" if outcome.network_ok else "待复查", outcome.error_code or "无", delay)
+            else:
+                detail = outcome
             self.detail = detail
             self.log(detail)
         except RepairDeferred as exc:
@@ -333,7 +368,16 @@ class RecoveryController:
             if change_proxy:
                 self.ops.proxy_disable()
             self._next_degraded_check = None
-            ok, detail = self.ops.repair()
+            outcome = self.ops.repair()
+            if isinstance(outcome, RepairResult):
+                ok, detail = outcome.network_ok is True, outcome.detail
+                delay = self._repair_delay(outcome)
+                if not ok:
+                    self.log("校园网恢复：%s，%g 秒后可重试（公网检测继续）" % (
+                        "仅检查，未提交登录" if outcome.no_login_sent else "登录已提交或结果未确认",
+                        delay))
+            else:
+                ok, detail = outcome
             if not ok and self.ops.recheck_degraded:
                 self._next_degraded_check = max(now, self.clock()) + 30
             self.detail = detail

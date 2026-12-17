@@ -930,7 +930,7 @@ class TrayApp:
         policy = FailoverPolicy(
             detection_interval=float(self._interval()),
             failure_threshold=int(self._threshold()),
-            auth_cooldown=float(self._cooldown()))
+            auth_cooldown=self._failover_auth_cooldown())
         controller = self._build_dual_path_controller()
         return TrayFailoverBridge(
             mode=cfg.get("failover_mode", "MONITOR"),
@@ -1016,7 +1016,7 @@ class TrayApp:
             ssid=ssid, port=cfg.get("port"), yys=cfg.get("yys", "mobile"),
             account_format=cfg.get("account_format", "plain"),
             interval=int(self._interval()), threshold=int(self._threshold()),
-            auth_cooldown=int(self._cooldown()), switch_min_interval=300, yes=True)
+            auth_cooldown=int(self._failover_auth_cooldown()), switch_min_interval=300, yes=True)
         guard = engine._build_route_guard(observer, runner, eth, wifi, args,
                                           self.log, timers=self._timers)
         self.log.warning("智能自动已授权：接入真实组合执行器（受控路由/Metric 变更）")
@@ -2402,7 +2402,7 @@ class TrayApp:
         roles = resolve_roles(report, engine._load_adapters_config())
         args = SimpleNamespace(ssid=ssid, interval=int(self._interval()),
                                threshold=int(self._threshold()),
-                               auth_cooldown=int(self._cooldown()),
+                               auth_cooldown=int(self._failover_auth_cooldown()),
                                switch_min_interval=300, yes=False)
         return engine._build_route_guard(observer, runner, roles.get("ethernet"),
                                          roles.get("wifi"), args, self.log,
@@ -2939,6 +2939,10 @@ class TrayApp:
         except (TypeError, ValueError):
             value = 60
         return float(_clamp_cooldown(value))
+
+    def _failover_auth_cooldown(self) -> float:
+        # The generic tray timer also serves manual requests (60 s minimum).
+        return max(180.0, self._cooldown())
 
     def _threshold(self) -> int:
         try:
@@ -3841,7 +3845,9 @@ class TrayApp:
         else:
             result = self._repair_active_wifi(binding)
         if result.repair is None and result.error in (
-                SnnuAuthError.AUTH_PATH_UNCONFIRMED.value, SnnuAuthError.NO_IP.value):
+                SnnuAuthError.AUTH_PATH_UNCONFIRMED.value, SnnuAuthError.NO_IP.value,
+                SnnuAuthError.LINK_NOT_ASSOCIATED.value, SnnuAuthError.WIFI_RECONNECT_FAILED.value,
+                SnnuAuthError.PORTAL_UNREACHABLE.value):
             raise RepairDeferred(result.detail)
         return result.repair or RepairResult(error_code=result.error, detail=result.detail,
                                             retryable=True)
@@ -3930,7 +3936,7 @@ class TrayApp:
             return repaired
         from dataclasses import replace
         detail = getattr(reset, "detail", "") or "本机无线会话重建未能完成"
-        return replace(result, detail="%s；无线会话重建：%s" % (result.detail, detail))
+        return replace(result, no_login_sent=False, detail="%s；无线会话重建：%s" % (result.detail, detail))
 
     def _reset_degraded_wifi_session(self, repair_result):
         from campus_network import NetworkObserver, WindowsProbeEngine, _interface_dns
@@ -4175,11 +4181,7 @@ class TrayApp:
         def wifi_only_repair():
             if not wifi_only_needed:
                 return None
-            ok, _ = repair(wifi_only=True)
-            result = self._last_result
-            return ("校园 Wi-Fi 独立检查完成（公网=%s，认证状态=%s，错误码=%s）"
-                    % ("通过" if ok else "待复查", getattr(result.status, "value", "未分类"),
-                       result.error_code or "无"))
+            return repair(wifi_only=True)
 
         def standby_repair():
             from campus_resilience import StandbyWifiGuard
@@ -4203,6 +4205,8 @@ class TrayApp:
             if (is_confirmed_degraded_auth(previous) and getattr(self, "_last_auth_binding", None)
                     and not getattr(previous, "needs_user", False)):
                 self._last_result = self._recover_authenticated_degraded_wifi(previous)
+                if self._last_result is not previous:
+                    return self._last_result
 
         def repair(*, wifi_only=False):
             if wifi_only:
@@ -4223,7 +4227,7 @@ class TrayApp:
                         "校园网需要手动登录",
                         "自动登录未完成，请打开校园网登录页填写账号、密码和验证码：%s"
                         % PORTAL_ROOT))
-            return result.ok, result.detail
+            return result
 
         def network_repair():
             """Layer one: only ask Windows to reconnect SNNU Wi-Fi.
@@ -4245,7 +4249,7 @@ class TrayApp:
                 # The link is already associated.  Do not issue ``netsh
                 # wlan connect`` for a Portal/DNS problem: Windows may tear
                 # down the adapter even though only authentication is stale.
-                return True, "Wi-Fi 已连接，跳过强制重连"
+                return None  # No adapter action, so no stabilization delay.
             ok = wifi_reconnect(cfg.get("ssid") or "SNNU", self.log,
                                 profile=cfg.get("profile"),
                                 interface=cfg.get("interface"))
@@ -4317,7 +4321,7 @@ class TrayApp:
                             confirmation_delay=float(interval * max(1, int(
                                 self.get_config().get("recovery_failure_threshold", 3)) - 1)),
                             network_repair_delay=5.0,
-                            repair_retry_delay=float(max(60, min(3600, int(
+                            repair_retry_delay=float(max(180, min(3600, int(
                                 self.get_config().get("auth_retry_cooldown", 300))))),
                             uu_observe_delay=10.0,
                             uu_restart_delay=5.0,

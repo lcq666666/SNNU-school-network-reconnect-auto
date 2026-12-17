@@ -1283,7 +1283,7 @@ def portal_login_detailed(session: requests.Session, account: str, password: str
     except requests.RequestException as exc:
         return LoginOutcome(False, "无法打开登录页: %s" % type(exc).__name__,
                             status=PortalStatus.AUTH_REQUIRED,
-                            error_code=E_PORTAL_UNREACHABLE)
+                            error_code=E_PORTAL_UNREACHABLE, no_login_sent=True)
 
     # 2) 只读预检：已有会话且就是本账号 → 不 POST、不声称验证了新密码
     #    （F75-12：状态页显示 `学号@运营商`、提交为纯学号，须按规范化账号比较）
