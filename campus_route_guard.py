@@ -141,6 +141,7 @@ class RouteGuardError(str, Enum):
     INTERFACE_UNRESOLVED = "E_ROUTE_INTERFACE_UNRESOLVED"
     SWITCH_COOLDOWN = "E_ROUTE_SWITCH_COOLDOWN"
     PRECHECK_FAILED = "E_ROUTE_PRECHECK_FAILED"
+    PUBLIC_CHECK_FAILED = "E_ROUTE_PUBLIC_CHECK_FAILED"
     SNAPSHOT_FAILED = "E_ROUTE_SNAPSHOT_FAILED"
     APPLY_FAILED = "E_ROUTE_APPLY_FAILED"
     PERMISSION_DENIED = "E_ROUTE_PERMISSION_DENIED"
@@ -635,7 +636,8 @@ class RouteGuard:
 
     # ---- 主流程：受控切换 ---- #
     def apply(self, target: str, reason: str = "",
-              *, precheck: Optional[Callable[[], Tuple[bool, str]]] = None
+              *, precheck: Optional[Callable[[], Tuple[bool, str]]] = None,
+              postcheck: Optional[Callable[[], Tuple[bool, str]]] = None
               ) -> RouteChangeRecord:
         """执行一次**事务式**路由切换（未授权时零写入）。"""
         record = RouteChangeRecord(operation_id=uuid.uuid4().hex[:12],
@@ -671,6 +673,14 @@ class RouteGuard:
                 return self._refuse(record, RouteGuardError.PRECHECK_FAILED,
                                     "前置条件不满足：%s" % (why or "未说明"))
 
+        def verify_public():
+            if postcheck is None:
+                return True, ""
+            try:
+                return postcheck()
+            except Exception as exc:
+                return False, type(exc).__name__
+
         before = self.snapshot(target)
         record.before = before
         changes = self._plan_changes(target, before)
@@ -679,6 +689,10 @@ class RouteGuard:
             # 目标状态已满足：不产生任何写入，但仍须**验证出口**才可判成功。
             verification = self.verify(target_if)
             record.verification = verification
+            public_ok, public_detail = verify_public() if verification.ok else (False, "")
+            if verification.ok and not public_ok:
+                return self._refuse(record, RouteGuardError.PUBLIC_CHECK_FAILED,
+                                    "系统公网未通过：%s" % public_detail)
             if verification.ok:
                 record.status = RouteStatus.COMPLETED
                 record.ok = True
@@ -725,16 +739,18 @@ class RouteGuard:
         self._note_switch()
         verification = self.verify(target_if)
         record.verification = verification
-        if not verification.ok:
+        public_ok, public_detail = verify_public() if verification.ok else (False, "")
+        if not verification.ok or not public_ok:
             rollback_ok = self._restore(applied)
             record.rolled_back = rollback_ok
             record.status = (RouteStatus.ROLLED_BACK if rollback_ok
                              else RouteStatus.RECOVERY_REQUIRED)
-            record.error = (_EGRESS_ERROR[verification.verdict].value
-                            if rollback_ok else RouteGuardError.ROLLBACK_FAILED.value)
+            error = (RouteGuardError.PUBLIC_CHECK_FAILED if verification.ok
+                     else _EGRESS_ERROR[verification.verdict])
+            record.error = error.value if rollback_ok else RouteGuardError.ROLLBACK_FAILED.value
             record.detail = ("出口验证未通过（%s）：%s；已按快照回滚=%s"
-                             % (verification.verdict.value, verification.detail,
-                                rollback_ok))
+                             % (verification.verdict.value if not verification.ok else "public",
+                                public_detail or verification.detail, rollback_ok))
             self._finish(record)
             return record
 

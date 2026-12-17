@@ -12,6 +12,48 @@ from campus_core import RepairResult
 from campus_install import atomic_json
 
 
+class LifelineRoutePolicy:
+    """Pick a verified physical route using the current Windows egress."""
+
+    def __init__(self):
+        self._wired_key = None
+        self._wired_since = 0.0
+        self._wired_samples = 0
+        self._last_attempt = float("-inf")
+        self._failed_egress = None
+        self._failed_samples = 0
+
+    def choose(self, now, egress, system_online, verified, failed):
+        wired = verified.get("ethernet")
+        key = (wired.interface_index, wired.source_ip) if wired else None
+        if key is None or key != self._wired_key:
+            self._wired_since, self._wired_samples = now, 0
+            self._wired_key = key
+        if wired:
+            self._wired_samples += 1
+        current_failed = any(path.interface_index == egress for path in failed.values())
+        failed_egress = egress if current_failed and not system_online else None
+        if failed_egress is None or failed_egress != self._failed_egress:
+            self._failed_samples = 0
+            self._failed_egress = failed_egress
+        if failed_egress is not None:
+            self._failed_samples += 1
+        if egress is None or now - self._last_attempt < 15:
+            return None
+        if failed_egress is not None and self._failed_samples >= 3:
+            for path in (wired, verified.get("wifi")):
+                if path and path.interface_index != egress:
+                    return path
+        if (system_online and wired and egress != wired.interface_index
+                and now - self._wired_since >= 120 and self._wired_samples >= 5
+                and now - self._last_attempt >= 300):
+            return wired
+        return None
+
+    def note_attempt(self, now):
+        self._last_attempt = now
+
+
 class RepairDeferred(Exception):
     """A temporary prerequisite failed before Portal authentication began."""
 

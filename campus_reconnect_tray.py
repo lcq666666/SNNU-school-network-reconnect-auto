@@ -4062,11 +4062,16 @@ class TrayApp:
             self.log.warning("[无线会话恢复] 本轮安全检查未完成：%s", type(exc).__name__)
             return None
 
-    def _verify_lifeline_paths(self, primary, alternate, *, on_missing_evidence=None):
+    def _verify_lifeline_paths(self, primary, alternate, *, on_missing_evidence=None,
+                               on_routes=None):
         """Confirm the Windows route separately from physical link evidence."""
         verifier = self._build_path_verifier() if primary is not None or alternate is not None else None
         failed = False
         partially_online = False
+        verified_paths = {}
+        failed_paths = {}
+        from campus_session_reset import has_confirmed_internet_failure
+
         for request in (primary, alternate):
             if request is None or (hasattr(request, "source_ip")
                                    and not engine._valid_source_ipv4(request.source_ip)):
@@ -4080,6 +4085,7 @@ class TrayApp:
                 self.log.info("[三层恢复] %s 接口探测不可信：%s", request.role, result.reason)
                 continue
             if result.allows_recovery:
+                verified_paths[request.role] = request
                 partially_online = True
                 continue
             gate_error = getattr(result.gate_result, "error", None)
@@ -4089,9 +4095,13 @@ class TrayApp:
                 partially_online = True
                 continue
             self.log.info("[三层恢复] %s 接口验证未通过：%s", request.role, result.reason)
-            failed = True
+            if has_confirmed_internet_failure(result):
+                failed = True
+                failed_paths[request.role] = request
         with direct_session() as session:
             system_ok, _ = verify_internet(session, timeout=(2, 2), stop_on_failed_gate=True)
+        if on_routes is not None and on_routes(system_ok, verified_paths, failed_paths):
+            return True
         if system_ok:
             if self._automatic_setup_armed:
                 self._guard_proxy_health()
@@ -4102,6 +4112,79 @@ class TrayApp:
             if on_missing_evidence is not None:
                 on_missing_evidence()
         return None
+
+    def _lifeline_route_tick(self, system_online, verified, failed):
+        from types import SimpleNamespace
+
+        from campus_network import NetworkObserver, resolve_roles, _interface_dns
+        from campus_resilience import LifelineRoutePolicy
+        from campus_route_guard import RouteJournal
+        from tools import netdiag
+
+        def authorized():
+            cfg = self.get_config()
+            return (cfg.get("failover_mode") == "AUTO" and cfg.get("auto_switch_authorized")
+                    and cfg.get("lifeline_enabled") and not self._cancelled())
+
+        if not authorized():
+            self._lifeline_route_policy = None
+            return False
+        policy = getattr(self, "_lifeline_route_policy", None)
+        if policy is None:
+            policy = self._lifeline_route_policy = LifelineRoutePolicy()
+        runner = netdiag.PowerShellRunner(timeout=10)
+        observer = NetworkObserver(runner)
+        # Read Windows selection directly. A virtual adapter is not proof of
+        # the underlying physical route and must never authorize a metric write.
+        egress = None
+        if verified and (failed or system_online and "ethernet" in verified):
+            route = observer.route_lookup("8.8.8.8")
+            egress = getattr(route, "if_index", None)
+        now = time.monotonic()
+        path = policy.choose(now, egress, system_online, verified, failed)
+        if path is None:
+            return False
+        try:
+            if RouteJournal(engine.LOG_DIR / "route_journal.json").pending():
+                return False
+            report = netdiag.collect_health(runner)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.log.warning("[在线守护] 路由变更前的数据复查失败：%s", type(exc).__name__)
+            policy.note_attempt(now)
+            return False
+        roles = resolve_roles(report, engine._load_adapters_config())
+        if egress not in {item.if_index for item in roles.values() if item}:
+            return False
+        adapter = roles.get(path.role)
+        if (adapter is None or adapter.if_index != path.interface_index
+                or engine._wifi_source_ip(report, adapter.if_index) != path.source_ip
+                or set(_interface_dns(report, adapter.if_index)) != set(path.dns_servers)):
+            return False
+
+        def recheck():
+            if not authorized():
+                return False, "自动切换已暂停或关闭"
+            if path.role == "wifi":
+                ssid, _state = wifi_state(adapter.name)
+                if ssid != (self.get_config().get("ssid") or "SNNU").strip():
+                    return False, "当前无线网络未获自动接管授权"
+            if not self._build_path_verifier().verify(path).allows_recovery:
+                return False, "目标网卡公网复核未通过"
+            current = observer.route_lookup("8.8.8.8")
+            return (getattr(current, "if_index", None) == egress and authorized(),
+                    "系统出口或切换授权已变化")
+
+        def check_public():
+            with direct_session() as session:
+                return verify_internet(session, timeout=(2, 2), stop_on_failed_gate=True)
+
+        guard = engine._build_route_guard(
+            observer, runner, roles.get("ethernet"), roles.get("wifi"),
+            SimpleNamespace(yes=authorized()), self.log)
+        policy.note_attempt(now)
+        result = guard.apply(path.role, "在线守护验证物理线路后切换",
+                             precheck=recheck, postcheck=check_public)
+        return result.ok
 
     def _observe_lifeline_uu(self, now=None):
         import campus_resilience_windows as native
@@ -4176,26 +4259,14 @@ class TrayApp:
                 except Exception as exc:
                     self.log.info("[三层恢复] 活动接口快照暂不可用：%s", type(exc).__name__)
             return self._verify_lifeline_paths(
-                requests.get(role), requests.get(other), on_missing_evidence=mark_missing_evidence)
+                requests.get(role), requests.get(other), on_missing_evidence=mark_missing_evidence,
+                on_routes=lambda online, verified, failed: TrayApp._lifeline_route_tick(
+                    self, online, verified, failed))
 
         def wifi_only_repair():
             if not wifi_only_needed:
                 return None
             return repair(wifi_only=True)
-
-        def standby_repair():
-            from campus_resilience import StandbyWifiGuard
-            if not hasattr(self, "_standby_wifi_guard"):
-                self._standby_wifi_guard = StandbyWifiGuard(
-                    active(self._repair_standby_wifi), reset=active(self._reset_standby_wifi),
-                    log=self.log.info)
-            moment = time.monotonic()
-            observation = self.snapshot_source().observe(moment)
-            result = self._standby_wifi_guard.tick(observation.snapshot,
-                trusted=observation.trusted, now=moment)
-            if result is not None and not result.ok and not getattr(self, "_standby_auth_notified", False):
-                self._standby_auth_notified = True
-                self.notify("无线备用连接待恢复", result.detail or "无线公网未恢复，将继续检查")
 
         def recheck_degraded():
             # No repeat login POST during auth cooldown. Only the verified local
@@ -4311,7 +4382,6 @@ class TrayApp:
                         reboot_ready=reboot_ready,
                         reboot=active(native.schedule_reboot), cancel_reboot=native.cancel_reboot,
                         network_repair=active(network_repair),
-                        standby_repair=active(standby_repair),
                         wifi_only_repair=active(wifi_only_repair),
                         recheck_degraded=active(recheck_degraded))
                     self._lifeline = RecoveryController(
