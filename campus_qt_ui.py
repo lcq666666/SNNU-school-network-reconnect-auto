@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from campus_qt_priority import BackupWifiEntry, PriorityPage
+from campus_qt_settings import GuardPage, SettingsPage
 from campus_qt_theme import stylesheet, tone_color
 from campus_ui_prefs import load_theme_mode, resolve_theme, save_theme
 from campus_ui_state import (
@@ -135,6 +136,8 @@ class CampusMainWindow(QMainWindow):
     command_requested = Signal(str)
     # (command, payload) from the priority page: save/test/refresh.
     priority_command_requested = Signal(str, object)
+    guard_command_requested = Signal(str, object)
+    settings_command_requested = Signal(str, object)
     theme_mode_changed = Signal(str)
 
     def __init__(
@@ -147,6 +150,8 @@ class CampusMainWindow(QMainWindow):
         version: str = "0.12.0",
         backup_entries=None,
         saved_wifi_candidates=None,
+        config=None,
+        guard_events=None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -177,8 +182,31 @@ class CampusMainWindow(QMainWindow):
         self.priority_page.command_requested.connect(
             self.priority_command_requested)
         self._stack.addWidget(self.priority_page)
-        self._stack.addWidget(self._scroll(self._build_guard()))
-        self._stack.addWidget(self._scroll(self._build_settings()))
+        demo_config = {
+            "lifeline_enabled": True, "autostart": True,
+            "allow_manual_proxy_recovery": True,
+            "remote_restart_enabled": False, "yys": "mobile",
+            "update_check_enabled": True,
+        }
+        effective_config = config if config is not None else demo_config
+        self.guard_page = GuardPage(
+            effective_config,
+            guard_events if guard_events is not None else (
+                "演示事件：14:02 有线断开，已切换 SNNU 并认证成功",
+                "演示事件：13:47 代理故障，已临时关闭系统代理后还原",
+            ))
+        self.guard_page.command_requested.connect(
+            self.guard_command_requested)
+        self._stack.addWidget(self.guard_page)
+        self.settings_page = SettingsPage(
+            effective_config,
+            status_lines=("演示状态：监测中", "上次重连成功：刚刚"),
+            failover_text="演示状态：故障切换智能自动，当前出口 SNNU",
+            update_text="演示状态：已是最新版本",
+            account_label="演示账号")
+        self.settings_page.command_requested.connect(
+            self.settings_command_requested)
+        self._stack.addWidget(self.settings_page)
         root_layout.addWidget(self._stack, 1)
         self.setCentralWidget(root)
 

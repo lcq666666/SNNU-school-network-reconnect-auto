@@ -98,7 +98,7 @@ def stylesheet(theme: str) -> str:
     QPushButton#themeBtn:checked {{ background: {p['accent']};
                                     color: {p['accent_text']};
                                     font-weight: 800; }}
-    #stepCell {{ background: transparent; }}
+    #stepCell, #settingRow {{ background: transparent; }}
     #stepName {{ font-size: 12px; color: {p['muted']}; }}
     #stepState {{ font-size: 12px; font-weight: 700; }}
     #sectionTitle {{ font-size: 15px; font-weight: 800; }}
@@ -126,6 +126,11 @@ def stylesheet(theme: str) -> str:
                   border: 1px solid {p['seg_border']}; border-radius: 10px;
                   padding: 9px 12px; }}
     #searchBox:focus {{ border-color: {p['accent']}; }}
+    #choiceBox, #numberBox {{ background: {p['surface']};
+                  color: {p['text']}; border: 1px solid {p['seg_border']};
+                  border-radius: 10px; padding: 8px 10px; }}
+    #choiceBox QAbstractItemView {{ background: {p['surface']};
+                  color: {p['text']}; selection-background-color: {p['nav_hover']}; }}
     #toast {{ color: {p['chip_text']}; font-size: 12px; font-weight: 700; }}
     QDialog {{ background: {p['bg']}; }}
     QScrollArea {{ border: none; background: transparent; }}
