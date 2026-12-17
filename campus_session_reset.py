@@ -161,6 +161,8 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
             return None
         if cancelled():
             return None
+        from campus_recovery_deadline import operation_timeout
+        operation_timeout(8, reserve=15)
         record = {"last_attempt": now, "stage": "reserved", "if_index": wifi.if_index}
         atomic_json(journal, record)
         log("无线旧会话公网未恢复，已核对本机身份，开始重建无线会话")

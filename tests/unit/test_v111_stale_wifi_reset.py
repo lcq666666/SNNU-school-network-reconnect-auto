@@ -282,7 +282,7 @@ def test_active_wifi_reset_requires_two_bound_failure_rounds_and_exact_identity(
         snapshot_source=lambda: SimpleNamespace(
             observe=lambda now: SimpleNamespace(trusted=True, snapshot=snap)),
         _build_path_verifier=lambda: verifier,
-        _repair_active_wifi=lambda wifi: repairs.append(wifi) or SimpleNamespace(
+        _repair_active_wifi=lambda wifi, *, force_login: repairs.append(wifi) or SimpleNamespace(
             ok=True,
             repair=RepairResult(auth_ok=True, network_ok=True,
                                 status=PortalStatus.ONLINE, detail="强制重新登录成功")),

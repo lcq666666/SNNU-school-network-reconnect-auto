@@ -1320,11 +1320,12 @@ class PowerShellRunner:
 
     def _execute(self, script):
         full = _POWERSHELL_PRELUDE + "\n" + script
+        from campus_recovery_deadline import operation_timeout
         args = [self.shell, "-NoProfile", "-NonInteractive", "-Command", full]
         try:
             done = subprocess.run(
                 args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                timeout=self.timeout,
+                timeout=operation_timeout(self.timeout),
                 creationflags=_CREATE_NO_WINDOW if sys.platform == "win32" else 0)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return 1, "", "%s: %s" % (type(exc).__name__, exc)

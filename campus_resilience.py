@@ -12,6 +12,30 @@ from campus_core import RepairResult
 from campus_install import atomic_json
 
 
+class CampusRecoveryWindow:
+    """One 45-second allowance shared by all SNNU recovery steps."""
+
+    def __init__(self, *, clock=time.monotonic):
+        self.clock = clock
+        self.expires_at = None
+        self.radio_retried = False
+
+    @property
+    def exhausted(self):
+        return self.expires_at is not None and self.clock() >= self.expires_at
+
+    def scope(self):
+        from campus_recovery_deadline import campus_deadline
+
+        if self.expires_at is None:
+            self.expires_at = self.clock() + 45.0
+        return campus_deadline(self.expires_at, self.clock)
+
+    def clear(self):
+        self.expires_at = None
+        self.radio_retried = False
+
+
 class LifelineRoutePolicy:
     """Pick a verified physical route using the current Windows egress."""
 

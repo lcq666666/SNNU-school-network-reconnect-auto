@@ -182,8 +182,29 @@ def setup_logging(verbose: bool, *, guard: bool = False) -> logging.Logger:
     return logger
 
 
+class DeadlineSession(requests.Session):
+    def send(self, request, **kwargs):
+        from urllib3.util import Timeout
+        from campus_recovery_deadline import operation_timeout, seconds_left
+
+        remaining = seconds_left()
+        if remaining is not None:
+            total = operation_timeout(remaining)
+            timeout = kwargs.get("timeout")
+            if isinstance(timeout, (tuple, int, float)):
+                connect, read = timeout if isinstance(timeout, tuple) else (timeout, timeout)
+                kwargs["timeout"] = Timeout(total=total, connect=min(connect, total),
+                                            read=min(read, total))
+            elif isinstance(timeout, Timeout):
+                kwargs["timeout"] = Timeout(total=min(timeout.total or total, total),
+                                            connect=min(timeout.connect_timeout or total, total))
+            else:
+                kwargs["timeout"] = Timeout(total=total)
+        return super().send(request, **kwargs)
+
+
 def direct_session() -> requests.Session:
-    session = requests.Session()
+    session = DeadlineSession()
     session.trust_env = False
     session.headers.update({"User-Agent": UA, "Cache-Control": "no-cache"})
     _prefer_ipv4()
@@ -714,8 +735,12 @@ class PathVerifier:
                     _close_quietly(session)
 
             # Each target gets its own bound requests.Session and cookie jar.
+            from contextvars import copy_context
+
             with ThreadPoolExecutor(max_workers=4) as pool:
-                results = list(pool.map(probe, (self.gate,) + self.cross))
+                futures = [pool.submit(copy_context().run, probe, spec)
+                           for spec in (self.gate,) + self.cross]
+                results = [future.result() for future in futures]
             for _, _, failure in results:
                 if failure is not None:
                     return failure
@@ -952,9 +977,11 @@ def _run_console(args, timeout: float = 5.0) -> Tuple[Optional[int], str]:
     该常量仅 Windows 存在，非 Windows 下回退为 0，行为不变。
     """
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    from campus_recovery_deadline import operation_timeout
+
     try:
         done = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              timeout=timeout, check=False, creationflags=creationflags)
+                              timeout=operation_timeout(timeout), check=False, creationflags=creationflags)
     except (OSError, subprocess.TimeoutExpired):
         return None, ""
     return done.returncode, _decode_console(done.stdout)
@@ -1006,9 +1033,11 @@ def wifi_renew(interface: Optional[str], log: logging.Logger,
     name = (interface or "").strip()
     args = ["ipconfig", "/renew"] + ([name] if name else [])
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    from campus_recovery_deadline import operation_timeout
+
     try:
         done = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              timeout=10, check=False, creationflags=creationflags)
+                              timeout=operation_timeout(10), check=False, creationflags=creationflags)
     except (OSError, subprocess.TimeoutExpired) as exc:
         log.warning("DHCP 续租异常: %s", type(exc).__name__)
         return False
@@ -1016,15 +1045,17 @@ def wifi_renew(interface: Optional[str], log: logging.Logger,
         log.info("DHCP 续租未完成（返回码 %s）", done.returncode)
         return False
     ready = wait or (lambda: _ipv4_ready(interface))
+    from campus_recovery_deadline import expired, bounded_wait
+
     deadline = time.monotonic() + max(0.0, timeout)
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline and not expired():
         try:
             if ready():
                 log.info("Wi-Fi %s DHCP 续租后已获得可用地址。", name or "接口")
                 return True
         except Exception as exc:
             log.warning("等待 DHCP 地址异常: %s", type(exc).__name__)
-        time.sleep(2.0)
+        bounded_wait(time.sleep, 2.0)
     log.warning("Wi-Fi %s DHCP 续租后仍无可用 IPv4。", name or "接口")
     return False
 
@@ -1048,9 +1079,11 @@ def wifi_reconnect(ssid: str, log: logging.Logger, profile: Optional[str] = None
     if interface:
         args.append("interface=%s" % interface)
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    from campus_recovery_deadline import operation_timeout
+
     try:
         done = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              timeout=10, check=False, creationflags=creationflags)
+                              timeout=operation_timeout(10), check=False, creationflags=creationflags)
     except (OSError, subprocess.TimeoutExpired) as exc:
         log.warning("netsh 重连 Wi-Fi 异常: %s", type(exc).__name__)
         return False
@@ -1059,17 +1092,35 @@ def wifi_reconnect(ssid: str, log: logging.Logger, profile: Optional[str] = None
         return False
     log.info("netsh 已发起连接 Wi-Fi %s，等待 IP 就绪…", name)
     ready = wait or (lambda: _ipv4_ready(interface))
+    from campus_recovery_deadline import expired, bounded_wait
+
     deadline = time.monotonic() + max(0.0, timeout)
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline and not expired():
         try:
             if ready():
                 log.info("Wi-Fi %s 已获得可用地址。", name)
                 return True
         except Exception as exc:
             log.warning("等待 IP 就绪异常: %s", type(exc).__name__)
-        time.sleep(2.0)
+        bounded_wait(time.sleep, 2.0)
     log.warning("Wi-Fi %s 连接后 %d 秒内未获得可用 IP/路由。", name, int(timeout))
     return False
+
+
+def reconnect_associated_wifi(ssid, interface, profile, log):
+    """Reconnect only the confirmed SNNU interface and wait for the target SSID."""
+    from campus_recovery_deadline import operation_timeout
+
+    if not interface or wifi_state(interface)[0] != ssid:
+        return False
+    operation_timeout(1, reserve=10)
+    status, _ = _run_console(["netsh", "wlan", "disconnect", "interface=%s" % interface])
+    if status != 0:
+        return False
+    return wifi_reconnect(
+        ssid, log, profile=profile, interface=interface,
+        wait=lambda: wifi_state(interface)[0] == ssid and _ipv4_ready(interface),
+        timeout=10)
 
 
 def get_credentials() -> Optional[Tuple[str, str]]:

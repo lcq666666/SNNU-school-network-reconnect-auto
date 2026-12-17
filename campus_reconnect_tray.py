@@ -3759,7 +3759,7 @@ class TrayApp:
             self.log.warning("[代理守护] 连续三次代理探测失败：保留客户端，不自动停止或拉起窗口")
         return False
 
-    def _repair_standby_wifi(self, wifi, *, standby=True, reconnect_wifi=True):
+    def _repair_standby_wifi(self, wifi, *, standby=True, reconnect_wifi=True, force_login=False):
         from campus_network import NetworkObserver
         from campus_snnu import BackupLinkResult, SnnuBackupLink
         from tools.netdiag import PowerShellRunner
@@ -3770,20 +3770,28 @@ class TrayApp:
             return BackupLinkResult(error=E_AUTH_DEVICE_LIMIT, detail=detail,
                                     repair=RepairResult(error_code=E_AUTH_DEVICE_LIMIT,
                                                         detail=detail, needs_user=True))
+        from campus_recovery_deadline import bounded_wait, expired
+
+        def cancelled():
+            return self._cancelled() or expired()
+
+        def wait(seconds):
+            return bounded_wait(self.stop_event.wait, seconds)
+
         observer = NetworkObserver(PowerShellRunner(timeout=10))
         with direct_session() as session:
             link = SnnuBackupLink(
                 ops=engine._snnu_ops(session, observer, self.log, wifi.interface,
-                                     require_web=True,
+                                     require_web=True, force_login=force_login,
                                      captcha_max_attempts=cfg.get("captcha_max_attempts", 3),
-                                     cancelled=self._cancelled,
-                                     sleep=self.stop_event.wait), session=session,
+                                     cancelled=cancelled,
+                                     sleep=wait), session=session,
                 target_ssid=cfg.get("ssid") or "SNNU", interface=wifi.interface,
                 if_index=wifi.if_index, source_ip=wifi.source_ip,
                 allow_auth=True, reconnect_wifi=reconnect_wifi, port=cfg.get("port"),
                 operator=cfg.get("yys", "mobile"),
                 account_format=cfg.get("account_format", "plain"),
-                sleep=self.stop_event.wait, log=self.log.info)
+                sleep=wait, log=self.log.info)
             result = link.run()
         if getattr(getattr(result, "repair", None), "error_code", None) == E_AUTH_DEVICE_LIMIT:
             self._device_limit_retry_at = time.monotonic() + 900
@@ -3805,8 +3813,8 @@ class TrayApp:
             self.notify("无线备用连接待恢复", result.detail or "校园认证未完成，请检查账号或打开登录页")
         return result
 
-    def _repair_active_wifi(self, wifi):
-        return self._repair_standby_wifi(wifi, standby=False)
+    def _repair_active_wifi(self, wifi, *, force_login=False):
+        return self._repair_standby_wifi(wifi, standby=False, force_login=force_login)
 
     def _repair_lifeline_wifi(self, *, wifi_only=False):
         from campus_network import resolve_roles
@@ -4055,7 +4063,7 @@ class TrayApp:
                     session=session, wifi=wifi, mac=adapter.mac, account=account,
                     journal=data_directory() / "wireless-session-reset.json",
                     primary_ready=failure_still_confirmed,
-                    relogin=lambda: self._repair_active_wifi(wifi),
+                    relogin=lambda: self._repair_active_wifi(wifi, force_login=True),
                     enabled=allowed(), cancelled=lambda: not allowed(),
                     log=self.log.info)
         except Exception as exc:
@@ -4220,6 +4228,25 @@ class TrayApp:
                 return action(*args)
             return run
 
+        from campus_recovery_deadline import CampusDeadlineExpired, operation_timeout
+        from campus_resilience import CampusRecoveryWindow
+
+        window = getattr(self, "_campus_window", None)
+        if window is None:
+            window = self._campus_window = CampusRecoveryWindow(clock=time.monotonic)
+
+        def campus(action):
+            def run(*args):
+                if window.exhausted and time.monotonic() >= window.expires_at + 60:
+                    window.clear()
+                try:
+                    with window.scope():
+                        operation_timeout(1)
+                        return action(*args)
+                except CampusDeadlineExpired as exc:
+                    raise RepairDeferred(str(exc)) from exc
+            return run
+
         wifi_only_needed = False
 
         def mark_missing_evidence():
@@ -4258,15 +4285,18 @@ class TrayApp:
                             requests[candidate] = request
                 except Exception as exc:
                     self.log.info("[三层恢复] 活动接口快照暂不可用：%s", type(exc).__name__)
-            return self._verify_lifeline_paths(
+            online = self._verify_lifeline_paths(
                 requests.get(role), requests.get(other), on_missing_evidence=mark_missing_evidence,
                 on_routes=lambda online, verified, failed: TrayApp._lifeline_route_tick(
                     self, online, verified, failed))
+            if online is True:
+                window.clear()
+            return online
 
         def wifi_only_repair():
             if not wifi_only_needed:
                 return None
-            return repair(wifi_only=True)
+            return campus(repair)(True)
 
         def recheck_degraded():
             # No repeat login POST during auth cooldown. Only the verified local
@@ -4279,12 +4309,27 @@ class TrayApp:
                 if self._last_result is not previous:
                     return self._last_result
 
-        def repair(*, wifi_only=False):
+        def repair(wifi_only=False):
             if wifi_only:
                 result = self._repair_lifeline_wifi(wifi_only=True)
             else:
                 result = self._repair_lifeline_wifi()
+            initial = result
             result = self._recover_authenticated_degraded_wifi(result)
+            binding = getattr(self, "_last_auth_binding", None)
+            # Only a completed renewal attempt can authorize the extra radio
+            # action. An identity refusal leaves the previous session alone.
+            if (result is not initial and not result.ok and not result.needs_user
+                    and binding and not window.radio_retried):
+                cfg = self.get_config()
+                target = (cfg.get("ssid") or "SNNU").strip()
+                try:
+                    operation_timeout(1, reserve=12)
+                    if not self._cancelled():
+                        window.radio_retried = True
+                        engine.reconnect_associated_wifi(target, binding[2], cfg.get("profile"), self.log)
+                except CampusDeadlineExpired:
+                    pass
             self._last_result = result
             error_code = str(getattr(result, "error_code", "") or "").upper()
             detail_upper = str(getattr(result, "detail", "") or "").upper()
@@ -4378,12 +4423,12 @@ class TrayApp:
                         restart_uu=active(restart_uu_after_network),
                         proxy_snapshot=native.proxy_snapshot,
                         proxy_disable=active(native.proxy_disable),
-                        proxy_restore=native.proxy_restore, repair=active(repair),
+                        proxy_restore=native.proxy_restore, repair=active(campus(repair)),
                         reboot_ready=reboot_ready,
                         reboot=active(native.schedule_reboot), cancel_reboot=native.cancel_reboot,
-                        network_repair=active(network_repair),
+                        network_repair=active(campus(network_repair)),
                         wifi_only_repair=active(wifi_only_repair),
-                        recheck_degraded=active(recheck_degraded))
+                        recheck_degraded=active(lambda: None if window.exhausted else campus(recheck_degraded)()))
                     self._lifeline = RecoveryController(
                         data_directory() / "recovery.json", ops,
                         policy=RecoveryPolicy(
