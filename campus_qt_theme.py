@@ -101,6 +101,33 @@ def stylesheet(theme: str) -> str:
     #stepCell {{ background: transparent; }}
     #stepName {{ font-size: 12px; color: {p['muted']}; }}
     #stepState {{ font-size: 12px; font-weight: 700; }}
+    #sectionTitle {{ font-size: 15px; font-weight: 800; }}
+    #dialogTitle {{ font-size: 18px; font-weight: 800; }}
+    #priorityList, #candidateList {{ background: transparent; border: none;
+                                      outline: none; }}
+    #priorityList::item {{ background: {p['surface']};
+                           border: 1px solid {p['border']};
+                           border-radius: 14px; margin-bottom: 8px; }}
+    #candidateList::item {{ background: {p['surface']};
+                            border: 1px solid {p['border']};
+                            border-radius: 10px; padding: 10px 12px;
+                            margin-bottom: 6px; }}
+    #candidateList::item:disabled {{ color: {p['muted']}; }}
+    #priorityRow {{ background: transparent; }}
+    #dragHandle {{ color: {p['muted']}; font-size: 18px; padding: 4px 2px; }}
+    QPushButton#switchBtn {{ background: transparent; color: {p['muted']};
+                             border: 1px solid {p['seg_border']};
+                             border-radius: 999px; padding: 7px 14px;
+                             font-size: 12px; font-weight: 700; }}
+    QPushButton#switchBtn:checked {{ background: {p['chip_bg']};
+                                     color: {p['chip_text']};
+                                     border-color: {p['chip_bg']}; }}
+    #searchBox {{ background: {p['surface']}; color: {p['text']};
+                  border: 1px solid {p['seg_border']}; border-radius: 10px;
+                  padding: 9px 12px; }}
+    #searchBox:focus {{ border-color: {p['accent']}; }}
+    #toast {{ color: {p['chip_text']}; font-size: 12px; font-weight: 700; }}
+    QDialog {{ background: {p['bg']}; }}
     QScrollArea {{ border: none; background: transparent; }}
     QScrollArea > QWidget > QWidget {{ background: transparent; }}
     """

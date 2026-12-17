@@ -1,4 +1,4 @@
-"""PySide6 main-window shell (P2 of the frontend refactor).
+"""PySide6 main-window shell (P2/P3 of the frontend refactor).
 
 One window, four pages, A daytime / B nighttime themes sharing one
 layout. The overview renders a read-only ``UiState`` snapshot; rendering
@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from campus_qt_priority import BackupWifiEntry, PriorityPage
 from campus_qt_theme import stylesheet, tone_color
 from campus_ui_prefs import load_theme_mode, resolve_theme, save_theme
 from campus_ui_state import (
@@ -84,6 +85,19 @@ def demo_state() -> UiState:
     )
 
 
+DEMO_SAVED_WIFI = ("手机热点", "办公室网络", "图书馆访客", "宿舍路由器")
+
+
+def demo_backup_entries() -> tuple:
+    """Demo rows until the controller feeds the real snapshot (P5)."""
+    return (
+        BackupWifiEntry("手机热点", enabled=True, visible=True,
+                        last_success=None),
+        BackupWifiEntry("办公室网络", enabled=True, visible=False,
+                        last_success="12 月 15 日"),
+    )
+
+
 def _label(text: str, name: str = "", wrap: bool = False) -> QLabel:
     widget = QLabel(text)
     if name:
@@ -119,6 +133,8 @@ class CampusMainWindow(QMainWindow):
     """Qt shell: sidebar navigation plus four pages, theme at bottom-left."""
 
     command_requested = Signal(str)
+    # (command, payload) from the priority page: save/test/refresh.
+    priority_command_requested = Signal(str, object)
     theme_mode_changed = Signal(str)
 
     def __init__(
@@ -129,6 +145,8 @@ class CampusMainWindow(QMainWindow):
         persist_theme: Callable[[str], bool] = save_theme,
         hour_provider: Callable[[], int] = lambda: datetime.now().hour,
         version: str = "0.12.0",
+        backup_entries=None,
+        saved_wifi_candidates=None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -150,7 +168,15 @@ class CampusMainWindow(QMainWindow):
         self._stack = QStackedWidget()
         self._overview_widgets = {}
         self._stack.addWidget(self._scroll(self._build_overview()))
-        self._stack.addWidget(self._scroll(self._build_priority()))
+        self.priority_page = PriorityPage(
+            backup_entries if backup_entries is not None
+            else demo_backup_entries(),
+            saved_wifi_candidates if saved_wifi_candidates is not None
+            else DEMO_SAVED_WIFI,
+        )
+        self.priority_page.command_requested.connect(
+            self.priority_command_requested)
+        self._stack.addWidget(self.priority_page)
         self._stack.addWidget(self._scroll(self._build_guard()))
         self._stack.addWidget(self._scroll(self._build_settings()))
         root_layout.addWidget(self._stack, 1)
@@ -316,25 +342,6 @@ class CampusMainWindow(QMainWindow):
             button.setEnabled(False)
             layout.addWidget(button)
         return frame
-
-    def _build_priority(self) -> QWidget:
-        page, layout = self._page(
-            "网络优先级",
-            "有线和 SNNU 固定在前。备用网络拖动排序，加入即允许自动连接，"
-            "包括可能消耗流量的手机热点。")
-        rows = (
-            ("1 · 有线", "固定第一 · 未插入时等待，稳定后自动切回", ""),
-            ("2 · SNNU", "固定第二 · 需要接管时才补登", ""),
-            ("3 · 手机热点", "附近可见 · 可能消耗流量", "立即测试"),
-            ("4 · 办公室网络", "不在附近 · 上次成功 12 月 15 日", "立即测试"),
-        )
-        for title, note, action in rows:
-            layout.addWidget(self._static_row(title, note, action))
-        layout.addWidget(_label(
-            "骨架阶段：排序、添加和测试将在 P3 接入现有备用网络配置。",
-            "subtitle", wrap=True))
-        layout.addStretch(1)
-        return page
 
     def _build_guard(self) -> QWidget:
         page, layout = self._page(
