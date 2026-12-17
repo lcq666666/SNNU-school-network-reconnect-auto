@@ -45,6 +45,15 @@ def proxy_snapshot():
     return values
 
 
+def set_manual_proxy_enabled(enabled):
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, PROXY_REG_PATH, 0,
+                        winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, int(enabled))
+    if not default_refresh():
+        raise OSError("系统代理刷新失败")
+
+
 def proxy_disable():
     import winreg
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, PROXY_REG_PATH, 0,

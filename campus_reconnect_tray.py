@@ -277,6 +277,7 @@ DEFAULT_CONFIG = {
     "lifeline_reboot_enabled": False,
     "standby_session_reset_enabled": True,
     "backup_wifi_profiles": [],
+    "allow_manual_proxy_recovery": False,
     "lock_after_autologon": True,
     "autologon_prompted": False,
     "update_check_enabled": True,  # 启动 15 秒后首次检查，失败 5 分钟重试
@@ -597,6 +598,7 @@ def load_config() -> dict:
     cfg[key] = raw.get(key, DEFAULT_CONFIG[key]) is True
     from campus_saved_wifi import clean_order
     cfg["backup_wifi_profiles"] = clean_order(raw.get("backup_wifi_profiles"))
+    cfg["allow_manual_proxy_recovery"] = raw.get("allow_manual_proxy_recovery") is True
     if not result.ok:
         logger = logging.getLogger("campus")
         for issue in result.issues:
@@ -1647,9 +1649,9 @@ class TrayApp:
             from dataclasses import replace
             from campus_ui_state import StepView, UuView
             available = getattr(self, "_uu_available", None)
-            healthy = lifeline.last_network is True and lifeline.last_uu is True
+            healthy = lifeline.last_network is True and (lifeline.last_uu is True or available is False)
             overall = "HEALTHY" if healthy else "RECOVERING"
-            if lifeline.last_network is None or lifeline.last_uu is None:
+            if lifeline.last_network is None or (lifeline.last_uu is None and available is not False):
                 overall = "UNKNOWN"
             model = replace(model, overall=overall,
                             mode_label="在线守护",
@@ -1659,7 +1661,8 @@ class TrayApp:
                                       StepView("uu", "保持 UU 在线", "disabled" if available is False
                                                else "done" if lifeline.last_uu is True else "active")),
                             uu=UuView(enabled=available is not False,
-                                      label=("状态待确认" if lifeline.last_uu is None else
+                                      label=("未检测到 UU" if available is False else
+                                             "状态待确认" if lifeline.last_uu is None else
                                              "已建立连接" if lifeline.last_uu else "正在恢复"),
                                       tone=("unknown" if lifeline.last_uu is None else
                                             "ok" if lifeline.last_uu else "busy"),
@@ -3079,6 +3082,7 @@ class TrayApp:
                     now, observation.snapshot, trusted=True,
                     result=TickResult(at=now, mode=FailoverMode.MONITOR,
                                       state=self.failover.manager.state))
+            self._remote_poll(now)
             self._lifeline_tick()
             next_tick = self._next_probe_time(now)
             window = getattr(self, "_campus_window", None)
@@ -3720,6 +3724,9 @@ class TrayApp:
     def _automatic_setup_tick(self):
         if not self._automatic_setup_armed or self._cancelled():
             return
+        if self.get_config().get("lifeline_enabled", False):
+            # Lifeline owns proxy recovery and must keep its transaction intact.
+            return
         if not self.get_config().get("automatic_proxy_enabled", True):
             return
         if self._repair_busy.is_set() or self._lifeline_busy.is_set():
@@ -3748,6 +3755,10 @@ class TrayApp:
             self._repair_busy.clear()
 
     def _guard_proxy_health(self):
+        cfg = self.get_config()
+        allowed = cfg.get("allow_manual_proxy_recovery") is True
+        if allowed or (data_directory() / "manual-proxy-recovery.json").is_file():
+            return self._manual_proxy_health(allowed and not self._cancelled())
         endpoint = self._observed_proxy_endpoint()
         if endpoint is None or not self.get_config().get("automatic_proxy_enabled", True):
             return True
@@ -3765,6 +3776,36 @@ class TrayApp:
             self._automatic_setup_message = "联网软件连接异常，已保留客户端及原有配置"
             self.log.warning("[代理守护] 连续三次代理探测失败：保留客户端，不自动停止或拉起窗口")
         return False
+
+    def _manual_proxy_health(self, allowed):
+        from campus_manual_proxy_guard import ManualProxyGuard
+        from campus_resilience_windows import proxy_snapshot, set_manual_proxy_enabled
+
+        def probe(endpoint):
+            if not endpoint:
+                return False
+            with direct_session() as session:
+                session.proxies.update({"http": "http://" + endpoint, "https": "http://" + endpoint})
+                online, _ = verify_internet(session, timeout=(2, 2), stop_on_failed_gate=True)
+                return online
+
+        def application_online():
+            with engine.requests.Session() as session:
+                online, _ = verify_internet(session, timeout=(2, 2), stop_on_failed_gate=True)
+                return online
+
+        guard = getattr(self, "_manual_proxy_guard", None)
+        if guard is None:
+            guard = self._manual_proxy_guard = ManualProxyGuard(
+                data_directory() / "manual-proxy-recovery.json", proxy_snapshot,
+                set_manual_proxy_enabled, probe, application_online, self.log.info)
+        try:
+            state = guard.tick(allowed=allowed)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            self.log.warning("[代理守护] 无法确认代理设置：%s", type(exc).__name__)
+            state = "unknown"
+        self._lifeline_proxy_state = state
+        return state in {"healthy", "inactive", "restored", "temporarily_disabled"}
 
     def _repair_standby_wifi(self, wifi, *, standby=True, reconnect_wifi=True, force_login=False):
         from campus_network import NetworkObserver
@@ -4118,9 +4159,18 @@ class TrayApp:
         if on_routes is not None and on_routes(system_ok, verified_paths, failed_paths):
             return True
         if system_ok:
-            if self._automatic_setup_armed:
+            if on_routes is not None and "ethernet" not in verified_paths:
+                return_to_wifi = getattr(self, "_maybe_return_to_campus_wifi", None)
+                if return_to_wifi is not None and return_to_wifi() is False:
+                    return None
+            if (self._automatic_setup_armed
+                    or getattr(self, "config", {}).get("allow_manual_proxy_recovery")
+                    or (data_directory() / "manual-proxy-recovery.json").is_file()):
                 self._guard_proxy_health()
             return True
+        manual_guard = getattr(self, "_manual_proxy_guard", None)
+        if manual_guard is not None:
+            manual_guard.interrupt()
         if not partially_online:
             if failed:
                 return False
@@ -4181,8 +4231,13 @@ class TrayApp:
                 return False, "自动切换已暂停或关闭"
             if path.role == "wifi":
                 ssid, _state = wifi_state(adapter.name)
-                if ssid != (self.get_config().get("ssid") or "SNNU").strip():
-                    return False, "当前无线网络未获自动接管授权"
+                cfg = self.get_config()
+                if ssid != (cfg.get("ssid") or "SNNU").strip():
+                    profiles = cfg.get("backup_wifi_profiles") or []
+                    current = next((item for item in engine.wifi_interfaces()
+                                    if item.name == adapter.name and item.ssid == ssid), None)
+                    if current is None or current.profile not in profiles:
+                        return False, "当前无线网络未获自动接管授权"
             if not self._build_path_verifier().verify(path).allows_recovery:
                 return False, "目标网卡公网复核未通过"
             current = observer.route_lookup("8.8.8.8")
@@ -4263,6 +4318,10 @@ class TrayApp:
                         self.log.info("[在线守护] 备用 Wi-Fi %s 已接管系统出口", item.ssid)
                         self.snapshot_source().invalidate("备用 Wi-Fi 接管")
                         return True
+                    self.snapshot_source().invalidate("备用 Wi-Fi 已验证，等待系统出口复核")
+                    # The connection itself is usable. Leave it up so the
+                    # normal route transaction can validate the transition.
+                    return False
             except (CampusDeadlineExpired, OSError, RuntimeError):
                 self.log.info("[在线守护] 备用 Wi-Fi %s 未能在本轮验证", item.ssid)
         if (enabled() and original and original.ssid and original.profile in profiles
@@ -4274,6 +4333,82 @@ class TrayApp:
         self.log.info("[在线守护] 本轮没有可用的授权备用 Wi-Fi")
         return False
 
+    def _maybe_return_to_campus_wifi(self):
+        """Prefer SNNU again only when testing it will not cut an active session."""
+        from campus_recovery_deadline import campus_deadline
+        from campus_remote import ACTIVITY_IDLE
+        from campus_saved_wifi import visible_wifi
+
+        cfg = self.get_config()
+        guard = getattr(self, "remote", None)
+        now = time.monotonic()
+        if (not cfg.get("backup_wifi_profiles") or not cfg.get("auto_switch_authorized")
+                or cfg.get("failover_mode") != "AUTO" or self._cancelled()
+                or guard is None or not cfg.get("remote_guard")):
+            return
+        remote = guard.status()
+        if (remote.activity != ACTIVITY_IDLE or remote.sensitive or remote.at is None
+                or now - remote.at > max(15, 2 * cfg.get("remote_probe_interval", 30))):
+            self._campus_visible_since = None
+            return
+        if now < getattr(self, "_campus_scan_at", 0):
+            return
+        self._campus_scan_at = now + 25
+        if now < max(getattr(self, "_campus_failback_at", 0),
+                     getattr(self, "_device_limit_retry_at", 0),
+                     getattr(getattr(self, "_lifeline", None), "campus_retry_at", 0)):
+            return
+
+        target = (cfg.get("ssid") or "SNNU").strip()
+        current = [item for item in engine.wifi_interfaces()
+                   if item.connected and item.profile in cfg["backup_wifi_profiles"]
+                   and item.ssid and item.ssid != target
+                   and (not cfg.get("interface") or item.name == cfg["interface"])]
+        if len(current) != 1:
+            self._campus_visible_since = None
+            return
+        original = current[0]
+        nearby = visible_wifi(engine._run_console, original.name)
+        if nearby is None or target not in nearby:
+            self._campus_visible_since = None
+            return
+        since = getattr(self, "_campus_visible_since", None)
+        if since is None:
+            self._campus_visible_since = now
+            return
+        if now - since < 120 or self.get_config() != cfg or self._cancelled():
+            return
+        status = guard.status()
+        if status.activity != ACTIVITY_IDLE or status.sensitive:
+            return
+        self._campus_failback_at = now + 300
+        self._campus_visible_since = None
+        ready = False
+        try:
+            with campus_deadline(now + 45):
+                if wifi_reconnect(target, self.log, profile=cfg.get("profile"),
+                                  interface=original.name, timeout=15,
+                                  wait=lambda: (wifi_state(original.name)[0] == target
+                                                and engine._ipv4_ready(original.name))):
+                    result = self._repair_lifeline_wifi(wifi_only=True)
+                    if result.network_ok is True:
+                        with direct_session() as session:
+                            ready, _ = verify_internet(session, timeout=(2, 2), stop_on_failed_gate=True)
+        except (RepairDeferred, OSError):
+            pass
+        finally:
+            if not ready and wifi_state(original.name)[0] != original.ssid:
+                wifi_reconnect(original.ssid, self.log, profile=original.profile,
+                               interface=original.name, timeout=10,
+                               wait=lambda: wifi_state(original.name)[0] == original.ssid)
+            self.snapshot_source().invalidate("SNNU 切回复核完成")
+        if ready:
+            self.log.info("[在线守护] 远控空闲，已切回 SNNU")
+            return True
+        with direct_session() as session:
+            online, _ = verify_internet(session, timeout=(2, 2), stop_on_failed_gate=True)
+            return online
+
     def _observe_lifeline_uu(self, now=None):
         import campus_resilience_windows as native
 
@@ -4283,7 +4418,7 @@ class TrayApp:
             available = self._uu_available = native.uu_available()
             self._uu_discovery_at = now + (15 if available is None else 60)
         if available is not True:
-            return True if available is False else None
+            return None
         return native.uu_connected()
 
     def _lifeline_tick(self):
@@ -4486,6 +4621,10 @@ class TrayApp:
                 return False
             if self._uu_available is False:
                 return False
+            remote_guard = getattr(self, "remote", None)
+            if remote_guard and remote_guard.status().sensitive:
+                self.log.info("[三层恢复] 远控会话仍活跃，暂缓重启 UU")
+                return False
             guard = self._get_restart_guard()
             allowed, reason = guard.allow()
             if not allowed:
@@ -4528,6 +4667,7 @@ class TrayApp:
                 if self._lifeline is None:
                     ops = RecoveryOps(
                         network_ok=network_ok, uu_ok=lambda: TrayApp._observe_lifeline_uu(self),
+                        uu_required=lambda: getattr(self, "_uu_available", None) is not False,
                         restart_uu=active(restart_uu_after_network),
                         proxy_snapshot=native.proxy_snapshot,
                         proxy_disable=active(native.proxy_disable),
@@ -4558,11 +4698,21 @@ class TrayApp:
                 system_ok = self._lifeline.last_network
                 self._last_system_probe = ((system_ok, "三层恢复独立公网校验")
                                            if system_ok is not None else None)
-                healthy = self._lifeline.last_network is True and self._lifeline.last_uu is True
+                uu_absent = getattr(self, "_uu_available", None) is False
+                healthy = self._lifeline.last_network is True and (
+                    self._lifeline.last_uu is True or uu_absent)
                 if healthy:
                     self._lifeline_auth_notified = False
-                self.set_state("online" if healthy else "reconnecting",
-                               self._lifeline.detail)
+                proxy_state = getattr(self, "_lifeline_proxy_state", None)
+                proxy_note = {
+                    "temporarily_disabled": "Windows 系统代理临时关闭",
+                    "unavailable": "系统代理异常",
+                    "unsupported": "系统代理自动配置脚本需人工处理",
+                }.get(proxy_state) if system_ok is True else None
+                detail = self._lifeline.detail
+                if proxy_note:
+                    detail += "，" + proxy_note
+                self.set_state("online" if healthy else "reconnecting", detail)
             except Exception as exc:
                 self.log.warning("[三层恢复] 本轮未完成：%s", type(exc).__name__)
                 self.set_state("error", "三层恢复本轮失败（%s），下轮继续" % type(exc).__name__)
@@ -5362,6 +5512,18 @@ class TrayApp:
         ttk.Label(net, text="采集最小间隔（秒）").grid(row=8, column=0, sticky="e", **pad)
         ttk.Spinbox(net, from_=1, to=60, textvariable=v_snap_interval, width=18).grid(
             row=8, column=1, sticky="w", **pad)
+        proxy_recovery = tk.BooleanVar(value=bool(self.get_config().get("allow_manual_proxy_recovery")))
+
+        def save_proxy_recovery():
+            change = {"allow_manual_proxy_recovery": proxy_recovery.get()}
+            if save_config(dict(self.get_config(), **change)):
+                self.update_config(change)
+            else:
+                proxy_recovery.set(bool(self.get_config().get("allow_manual_proxy_recovery")))
+
+        ttk.Checkbutton(net, text="确认故障后允许临时关闭 Windows 系统代理",
+                        variable=proxy_recovery, command=save_proxy_recovery).grid(
+            row=10, column=0, columnspan=2, sticky="w")
         ttk.Button(net, text="校园网代理兼容检查与修复…",
                    command=self._open_proxy_compat).grid(row=9, column=0, columnspan=2, sticky="w", pady=10)
 

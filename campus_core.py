@@ -733,7 +733,7 @@ def validate_config(raw: Any) -> ConfigLoadResult:
         "update_check_enabled", "update_notified_tag", "update_dismissed_tag",
         "lifeline_enabled", "lifeline_reboot_enabled", "lock_after_autologon",
         "automatic_proxy_enabled", "standby_session_reset_enabled", "autologon_prompted",
-        "backup_wifi_profiles",
+        "backup_wifi_profiles", "allow_manual_proxy_recovery",
     }
     unknown_keys = tuple(sorted(k for k in raw if k not in known))
     for key in unknown_keys:

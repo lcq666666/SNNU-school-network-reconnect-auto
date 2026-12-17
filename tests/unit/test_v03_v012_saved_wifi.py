@@ -29,3 +29,19 @@ def test_windows_profile_order_and_ssid_mapping():
 
 def test_failed_scan_preserves_unknown():
     assert visible_wifi(Mock(return_value=(1, "")), "WLAN") is None
+
+
+def test_active_remote_blocks_wireless_failback(monkeypatch):
+    from types import SimpleNamespace as NS
+    import campus_reconnect_tray as tray
+    from campus_remote import ACTIVITY_ACTIVE
+
+    no_switch = Mock(side_effect=AssertionError("must not inspect or switch Wi-Fi"))
+    monkeypatch.setattr(tray.engine, "wifi_interfaces", no_switch)
+    status = NS(activity=ACTIVITY_ACTIVE, sensitive=True, at=100)
+    app = NS(get_config=lambda: {"backup_wifi_profiles": ["Phone"],
+                                 "auto_switch_authorized": True,
+                                 "failover_mode": "AUTO", "remote_guard": True},
+             _cancelled=lambda: False, remote=NS(status=lambda: status))
+    tray.TrayApp._maybe_return_to_campus_wifi(app)
+    no_switch.assert_not_called()

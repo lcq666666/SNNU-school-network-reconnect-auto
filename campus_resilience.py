@@ -101,6 +101,7 @@ class RecoveryOps:
     standby_repair: Callable | None = None
     wifi_only_repair: Callable | None = None
     recheck_degraded: Callable | None = None
+    uu_required: Callable | None = None
 
 
 @dataclass(frozen=True)
@@ -216,19 +217,22 @@ class RecoveryController:
             self.detail = "网络状态采集失败，等待复核"
             self._try_wifi_only_repair(now)
             return
-        if network is True and uu is None:
+        uu_omitted = (network is True and self.ops.uu_required is not None
+                      and not self.ops.uu_required())
+        if network is True and uu is None and not uu_omitted:
             if self.state["outage_at"] is not None:
                 self.state.update(outage_at=None)
                 self.save()
             self.detail = "网络已确认，UU 状态采集失败，等待复核"
             return
-        if network is True and uu is True:
+        if network is True and (uu is True or uu_omitted):
             if (self.state["stage"] != "healthy" or self.state["outage_at"] is not None
                     or self.state["reboot_pending"] or self.state["next_action"]):
                 self.state.update(stage="healthy", outage_at=None, next_action=0,
                                   reboot_pending=False)
                 self.save()
-            self.detail = "公网校验通过，UU 已建立外部连接（远端会话可用性待控制端确认）"
+            self.detail = ("公网校验通过，未检测到 UU，仅守护网络" if uu_omitted else
+                           "公网校验通过，UU 已建立外部连接（远端会话可用性待控制端确认）")
             return
 
         if network is True and uu is False:
@@ -382,6 +386,10 @@ class RecoveryController:
             self.state = previous
             self.save()
             raise
+
+    @property
+    def campus_retry_at(self):
+        return self._next_wifi_only
 
     def _repair_delay(self, result):
         """Only read-only outcomes get a shorter retry than an actual login."""

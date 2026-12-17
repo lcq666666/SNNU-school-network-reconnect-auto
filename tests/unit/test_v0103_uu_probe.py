@@ -59,7 +59,7 @@ def test_uu_discovery_rechecks_initial_absence(monkeypatch):
     monkeypatch.setattr(native, "uu_available", lambda: next(results))
     monkeypatch.setattr(native, "uu_connected", lambda: False)
     app = SimpleNamespace()
-    assert TrayApp._observe_lifeline_uu(app, now=100) is True
-    assert TrayApp._observe_lifeline_uu(app, now=120) is True
+    assert TrayApp._observe_lifeline_uu(app, now=100) is None
+    assert TrayApp._observe_lifeline_uu(app, now=120) is None
     assert TrayApp._observe_lifeline_uu(app, now=160) is False
     assert app._uu_available is True

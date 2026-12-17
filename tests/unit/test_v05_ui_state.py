@@ -788,6 +788,8 @@ def test_ui71_on_detect_now_enqueues_and_respects_pause(monkeypatch):
 # UI8x：真实 Tk 冒烟（无 Tk 环境自动跳过；**不依赖截图**）
 # --------------------------------------------------------------------------- #
 def test_ui80_dashboard_and_settings_windows_build_and_render(monkeypatch):
+    import campus_saved_wifi
+    monkeypatch.setattr(campus_saved_wifi, "saved_wifi", lambda *args: ["演示备用网络"])
     """主界面 / 设置面板能真实建起来并渲染一次（覆盖纯映射之外的 Tk 装配代码）。
 
     只做**构造 + 一次渲染 + 关闭**：不点击网络按钮、不读写注册表、不发起探测。
@@ -843,7 +845,7 @@ def test_ui80_dashboard_and_settings_windows_build_and_render(monkeypatch):
                     if isinstance(child, ttk.Frame)][0].winfo_children()[0]
         tabs = [notebook.tab(index, "text") for index in range(
             len(notebook.tabs()))]
-        assert tabs == ["基本", "网络", "恢复", "UU Remote", "诊断"], tabs
+        assert tabs == ["基本", "网络", "网络优先级", "恢复", "UU Remote", "诊断"], tabs
         settings.destroy()
         app.settings_win = None
     finally:
