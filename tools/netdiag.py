@@ -1057,7 +1057,7 @@ def collect_wifi_binding(runner: Any) -> DiagReport:
 
 
 def collect_health(runner: Any) -> DiagReport:
-    """只采集接口健康评估所需的 Windows 数据。独立查询最多三项并行。"""
+    """只采集接口健康评估所需的 Windows 数据。Windows 使用单次批量查询。"""
     return _collect_health(runner, include_routes=True)
 
 
@@ -1071,8 +1071,11 @@ def _collect_health(runner: Any, *, include_routes: bool) -> DiagReport:
     def query(name):
         return runner.run(name, COMMANDS[name])
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        replies = dict(zip(names, pool.map(query, names)))
+    if hasattr(runner, "health_batch"):
+        replies = runner.health_batch(names, required)
+    else:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            replies = dict(zip(names, pool.map(query, names)))
 
     for name in required:
         rc, output, error = replies[name]
@@ -1250,6 +1253,20 @@ def _decode(raw: bytes) -> str:
     return text
 
 
+# Read the same Windows providers directly. Loading the NetAdapter and
+# DnsClient cmdlet modules for every sample costs several seconds on Windows.
+_CIM = "Get-CimInstance -Namespace root/StandardCimv2 -ClassName "
+_HEALTH_QUERIES = {
+    "adapters": _CIM + "MSFT_NetAdapter | Select-Object Name,InterfaceDescription,"
+                "InterfaceGuid,InterfaceIndex,InterfaceOperationalStatus,NetworkAddresses,"
+                "InterfaceType,Virtual,HardwareInterface,ConnectorPresent,TransmitLinkSpeed,PnPDeviceID",
+    "ip_addresses": _CIM + "MSFT_NetIPAddress | Select-Object InterfaceIndex,InterfaceAlias,"
+                    "AddressFamily,IPAddress,PrefixLength,AddressState",
+    "dns_servers": _CIM + "MSFT_DNSClientServerAddress | Where-Object { $_.AddressFamily -eq 2 } "
+                   "| Select-Object InterfaceIndex,ServerAddresses",
+}
+
+
 class PowerShellRunner:
     """通过 PowerShell 执行只读诊断命令（Windows only）。
 
@@ -1265,6 +1282,43 @@ class PowerShellRunner:
     def run(self, name: str, script: str) -> Tuple[int, str, str]:
         assert_read_only(script)
         self.commands.append((name, script))
+        return self._execute(script)
+
+    def health_batch(self, names, required):
+        """One PowerShell startup and module load for a fresh, read-only snapshot."""
+        parts = ["$ErrorActionPreference='Stop'", "$snapshot=@{}"]
+        for name in names:
+            if name == "cim_adapters":
+                continue  # MSFT_NetAdapter already supplies the PnP device id.
+            query = _HEALTH_QUERIES.get(name, COMMANDS[name].rsplit("| ConvertTo-Json", 1)[0])
+            assert_read_only(query)
+            self.commands.append((name, query))
+            failure = "throw" if name in required else "$snapshot.%s=@()" % name
+            parts.append("try { $snapshot.%s=@(%s) } catch { %s }" % (name, query, failure))
+        parts.append("$snapshot | ConvertTo-Json -Depth 6 -Compress")
+        rc, output, error = self._execute("; ".join(parts))
+        if rc:
+            reason = "查询超时" if error.startswith("TimeoutExpired:") else f"退出码 {rc}"
+            raise RuntimeError(f"网络采集查询失败：批量查询（{reason}）")
+        try:
+            values = json.loads(output)
+        except ValueError as exc:
+            raise RuntimeError("网络采集查询失败：批量结果无法解析") from exc
+        if isinstance(values, dict):
+            values["cim_adapters"] = values.get("adapters")
+        for name in names:
+            if (not isinstance(values, dict) or not isinstance(values.get(name), list)
+                    or not all(isinstance(row, dict) for row in values[name])):
+                raise RuntimeError(f"网络采集查询失败：{name}（结果不完整）")
+        for row in values["adapters"]:
+            addresses = row.get("NetworkAddresses") or []
+            row.update(MacAddress=addresses[0] if addresses else "",
+                       MediaType={71: "802.11", 6: "802.3"}.get(row.get("InterfaceType"), ""),
+                       Status={1: "Up", 2: "Disconnected"}.get(row.get("InterfaceOperationalStatus"), "Unknown"),
+                       LinkSpeed=row.get("TransmitLinkSpeed"), PNPDeviceID=row.get("PnPDeviceID"))
+        return {name: (0, json.dumps(values[name]), "") for name in names}
+
+    def _execute(self, script):
         full = _POWERSHELL_PRELUDE + "\n" + script
         args = [self.shell, "-NoProfile", "-NonInteractive", "-Command", full]
         try:

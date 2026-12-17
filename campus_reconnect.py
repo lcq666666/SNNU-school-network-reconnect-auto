@@ -39,7 +39,9 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -623,7 +625,10 @@ class PathVerifier:
                  gate: ProbeSpec = VERIFY_GATE,
                  cross: Tuple[ProbeSpec, ...] = VERIFY_CROSS,
                  min_cross: int = VERIFY_MIN_CROSS,
-                 timeout: Tuple[float, float] = VERIFY_TIMEOUT) -> None:
+                 timeout: Tuple[float, float] = VERIFY_TIMEOUT,
+                 parallel: bool = False) -> None:
+        self.parallel = parallel
+        self._scope_lock = threading.Lock()
         self.engine = engine
         self.session_factory = session_factory
         self.gate = gate
@@ -669,7 +674,10 @@ class PathVerifier:
             return None, self._unreliable(path, problem, started)
 
         try:
-            scoped = self._scoped_for(path)
+            # Tray and lifeline workers share this verifier. Publish key and
+            # transport atomically so one interface cannot inherit another.
+            with self._scope_lock:
+                scoped = self._scoped_for(path)
         except Exception as exc:                             # noqa: BLE001 - 能力不可信
             return None, self._unreliable(
                 path, "接口约束失败：%s" % type(exc).__name__, started)
@@ -693,6 +701,26 @@ class PathVerifier:
     def verify(self, path: PathVerificationRequest) -> PathVerificationResult:
         """完整验证：闸门（百度）+ 交叉站点（≥2）**全部经指定接口**发出。"""
         started = time.monotonic()
+
+        if self.parallel:
+            def probe(spec):
+                session, failure = self._open_scoped(path, started)
+                if failure is not None:
+                    return None, False, failure
+                try:
+                    result, portal = _scoped_site_probe(session, spec, self.timeout)
+                    return result, portal, None
+                finally:
+                    _close_quietly(session)
+
+            # Each target gets its own bound requests.Session and cookie jar.
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(probe, (self.gate,) + self.cross))
+            for _, _, failure in results:
+                if failure is not None:
+                    return failure
+            return self._build_result(path, results[0][0], [r[0] for r in results[1:]],
+                                      any(r[1] for r in results), started)
 
         session, failure = self._open_scoped(path, started)
         if failure is not None:
@@ -1689,15 +1717,8 @@ def _build_route_guard(observer: Any, runner: Any, eth: Any, wifi: Any,
 
 def _wifi_source_ip(report: Any, if_index: Optional[int]) -> Optional[str]:
     """从只读诊断报告取无线接口的 IPv4 源地址（供 SNNU 会话绑定使用）。"""
-    if if_index is None:
-        return None
-    for row in getattr(report, "ip_addresses", None) or []:
-        if (row.get("if_index") == if_index
-                and row.get("address_family") == "IPv4"):
-            address = row.get("ip_address")
-            if address:
-                return str(address)
-    return None
+    from campus_network import _pick_ipv4
+    return _pick_ipv4(report, if_index)
 
 
 def _build_composite_executor(observer: Any, report: Any, wifi: Any,

@@ -380,7 +380,8 @@ def _pick_ipv4(report: Any, if_index: Optional[int]) -> Optional[str]:
     for row in getattr(report, "ip_addresses", []):
         if row.get("if_index") == if_index and row.get("address_family") == "IPv4":
             address = row.get("ip_address")
-            if address:
+            state = str(row.get("address_state") or "").lower()
+            if _valid_ipv4(address) and state in ("", "4", "preferred"):
                 return str(address)
     return None
 

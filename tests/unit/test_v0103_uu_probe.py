@@ -18,7 +18,7 @@ def test_uu_probe_treats_missing_user_process_as_disconnected(monkeypatch):
 
     monkeypatch.setattr(netdiag, "PowerShellRunner", Runner)
 
-    assert native.uu_connected() is False
+    assert native._uu_powershell() is False
     name, script = calls[0]
     assert name == "uu_connections"
     assert "Get-Process -ErrorAction SilentlyContinue" in script
@@ -36,7 +36,7 @@ def test_uu_probe_requires_external_connection_from_user_process(monkeypatch):
             return 0, json.dumps([{"RemoteAddress": "203.0.113.8"}]), ""
 
     monkeypatch.setattr(netdiag, "PowerShellRunner", Runner)
-    assert native.uu_connected() is True
+    assert native._uu_powershell() is True
 
 
 def test_uu_probe_keeps_command_failure_unknown(monkeypatch):
@@ -48,7 +48,7 @@ def test_uu_probe_keeps_command_failure_unknown(monkeypatch):
             return 1, "", "PowerShell unavailable"
 
     monkeypatch.setattr(netdiag, "PowerShellRunner", Runner)
-    assert native.uu_connected() is None
+    assert native._uu_powershell() is None
 
 
 def test_uu_discovery_rechecks_initial_absence(monkeypatch):

@@ -33,6 +33,7 @@ class RecoveryOps:
     network_repair: Callable | None = None
     standby_repair: Callable | None = None
     wifi_only_repair: Callable | None = None
+    recheck_degraded: Callable | None = None
 
 
 @dataclass(frozen=True)
@@ -80,6 +81,7 @@ class RecoveryController:
         self._reboot_at = None
         self._wifi_only_since = None
         self._next_wifi_only = 0.0
+        self._next_degraded_check = None
         self.lock = threading.RLock()
 
     def save(self):
@@ -131,11 +133,13 @@ class RecoveryController:
         # trigger a remote-client restart.
         uu = self.ops.uu_ok() if network is True else None
         self.last_network, self.last_uu = network, uu
-        if network is True and self.ops.standby_repair is not None:
+        if network is True and uu is not False and self.ops.standby_repair is not None:
             try:
                 self.ops.standby_repair()
             except Exception as exc:
                 self.log("备用链路维护未完成（%s），下轮继续检查" % type(exc).__name__)
+        if network is not False:
+            self._next_degraded_check = None
         if network is not None:
             self._wifi_only_since = None
         if network is None:
@@ -152,9 +156,11 @@ class RecoveryController:
             self.detail = "网络已确认，UU 状态采集失败，等待复核"
             return
         if network is True and uu is True:
-            self.state.update(stage="healthy", outage_at=None, next_action=0,
-                              reboot_pending=False)
-            self.save()
+            if (self.state["stage"] != "healthy" or self.state["outage_at"] is not None
+                    or self.state["reboot_pending"] or self.state["next_action"]):
+                self.state.update(stage="healthy", outage_at=None, next_action=0,
+                                  reboot_pending=False)
+                self.save()
             self.detail = "公网校验通过，UU 已建立外部连接（远端会话可用性待控制端确认）"
             return
 
@@ -168,6 +174,9 @@ class RecoveryController:
                 self.state.update(stage="uu_observe",
                                    next_action=now + self.policy.uu_observe_delay)
                 self.save()
+                self.detail = "网络已恢复，UU 外连未建立，等待稳定复核"
+                return
+            if self.state["stage"] == "uu_observe" and now < self.state["next_action"]:
                 self.detail = "网络已恢复，UU 外连未建立，等待稳定复核"
                 return
             if self.state["stage"] == "uu_wait":
@@ -216,6 +225,10 @@ class RecoveryController:
             self.save()
         self.detail = "网络或 UU 连接未恢复，阶段 %s" % self.state["stage"]
         if now < self.state["next_action"]:
+            if (self.state["stage"] == "network_repair" and self.ops.recheck_degraded
+                    and self._next_degraded_check is not None and now >= self._next_degraded_check):
+                self._next_degraded_check = now + 30
+                self.ops.recheck_degraded()
             return
         stage = self.state["stage"]
         if stage == "confirming":
@@ -292,9 +305,11 @@ class RecoveryController:
         delay = self.policy.repair_retry_delay
         try:
             detail = self.ops.wifi_only_repair()
-            if detail:
-                self.detail = detail
-                self.log(detail)
+            if not detail:
+                # No action (e.g. working fallback sites) consumes no auth budget.
+                return
+            self.detail = detail
+            self.log(detail)
         except RepairDeferred as exc:
             delay = self.policy.transient_repair_retry_delay
             self.detail = str(exc)
@@ -317,7 +332,10 @@ class RecoveryController:
         try:
             if change_proxy:
                 self.ops.proxy_disable()
+            self._next_degraded_check = None
             ok, detail = self.ops.repair()
+            if not ok and self.ops.recheck_degraded:
+                self._next_degraded_check = max(now, self.clock()) + 30
             self.detail = detail
             self.log("网络重连完成：%s" % ("已恢复" if ok else "等待后续验证"))
         except RepairDeferred as exc:

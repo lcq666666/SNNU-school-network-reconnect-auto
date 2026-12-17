@@ -71,22 +71,26 @@ def _read(session, url):
         response.close()
 
 
-def _identity_matches(session, base, wifi, mac, account):
+def _identity_matches(session, base, wifi, mac, account, log=lambda message: None):
     from campus_reconnect import normalize_account, parse_status_page
 
     body = _read(session, base + "/snnuportal/userstatus.jsp")
     if not body:
+        log("无线身份复核：未取得校园状态页")
         return False
     status = parse_status_page(body)
-    if not account or normalize_account(status.account) != normalize_account(account):
+    if not account or not status.account or normalize_account(status.account) != normalize_account(account):
+        log("无线身份复核：账号缺失或不一致")
         return False
     page = _Page()
     page.feed(body)
     current = re.search(r"当前\s*IP\s*[:：]\s*([0-9.]+)", " ".join(page.text), re.I)
     if current is None or current.group(1) != wifi.source_ip:
+        log("无线身份复核：当前 IP 缺失或不一致")
         return False
     expected_mac = re.sub(r"[^0-9a-f]", "", mac.lower())
-    if len(expected_mac) != 12:
+    if len(expected_mac) != 12 or expected_mac in {"000000000000", "ffffffffffff"}:
+        log("无线身份复核：本机硬件地址无效")
         return False
     for src in page.frames:
         url = urljoin(base + "/snnuportal/userstatus.jsp", src)
@@ -103,10 +107,14 @@ def _identity_matches(session, base, wifi, mac, account):
         details.feed(backend)
         for row in details.rows:
             ips = re.findall(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])", row)
-            macs = re.findall(r"(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}", row, re.I)
-            if wifi.source_ip in ips and any(
-                    re.sub(r"[:-]", "", value.lower()) == expected_mac for value in macs):
+            macs = re.findall(
+                r"(?<![0-9a-f:.-])(?:(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}|"
+                r"(?:[0-9a-f]{4}[.]){2}[0-9a-f]{4}|[0-9a-f]{12})(?![0-9a-f:.-])",
+                row, re.I)
+            if ips == [wifi.source_ip] and len(macs) == 1 and (
+                    re.sub(r"[:.-]", "", macs[0].lower()) == expected_mac):
                 return True
+    log("无线身份复核：未找到唯一匹配的本机 IP 和 MAC 记录")
     return False
 
 
@@ -146,7 +154,7 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
         if port is None:
             return None
         base = portal_base(port)
-        if not _identity_matches(session, base, wifi, mac, account):
+        if not _identity_matches(session, base, wifi, mac, account, log):
             log("无线 IP、MAC 或账号未能与校园记录核对，保留现有会话")
             return None
         if cancelled() or not primary_ready():

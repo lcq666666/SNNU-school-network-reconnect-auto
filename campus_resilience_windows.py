@@ -1,7 +1,9 @@
 """Windows actions used by the explicitly enabled three-stage controller."""
 from __future__ import annotations
 
+import csv
 import ipaddress
+import os
 import json
 import subprocess
 
@@ -98,7 +100,50 @@ def cycle_system_proxy(journal_path, *, snapshot=None, disable=None, restore=Non
     return True
 
 
+def _windows_output(command, *args):
+    path = os.path.join(os.environ["SystemRoot"], "System32", command)
+    return subprocess.run([path, *args], check=True, stdout=subprocess.PIPE,
+                          creationflags=subprocess.CREATE_NO_WINDOW,
+                          timeout=2).stdout.decode("ascii", "replace")
+
+
+def _external(address):
+    ip = ipaddress.ip_address(address)
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return not (ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast)
+
+
 def uu_connected():
+    """Use independent process and TCP tables; never infer loss from a query error."""
+    try:
+        tasks = _windows_output("tasklist.exe", "/FO", "CSV", "/NH")
+        rows = list(csv.reader(tasks.splitlines()))
+        if not rows or any(len(row) < 2 or not row[1].isdigit() for row in rows):
+            raise ValueError("invalid task list")
+        pids = {row[1] for row in rows if row[0].lower() in
+                ("gameviewer.exe", "gameviewerlauncher.exe")}
+        if not pids:
+            return False
+        table = _windows_output("netstat.exe", "-ano")
+        seen = False
+        for line in table.splitlines():
+            fields = line.split()
+            if not fields or fields[0] != "TCP":
+                continue
+            if len(fields) != 5 or not fields[4].isdigit():
+                raise ValueError("invalid TCP row")
+            if fields[3] == "ESTABLISHED":
+                seen = True
+                if fields[4] in pids and _external(fields[2].rsplit(":", 1)[0].strip("[]")):
+                    return True
+        if seen:
+            return False
+    except (OSError, subprocess.SubprocessError, ValueError, csv.Error):
+        pass
+    return _uu_powershell()
+
+
+def _uu_powershell():
     """Whether the UU user app has an established external TCP connection.
 
     The service child can remain alive after the remote desktop UI has exited.
@@ -116,14 +161,13 @@ def uu_connected():
     rc, output, _ = PowerShellRunner(timeout=5).run("uu_connections", script)
     if rc != 0:
         return None
-    rows = json.loads(output) if output.strip() else []
-    if isinstance(rows, dict):
-        rows = [rows]
-    for row in rows:
-        address = ipaddress.ip_address(row.get("RemoteAddress", "127.0.0.1"))
-        if not address.is_loopback and not address.is_unspecified and not address.is_link_local:
-            return True
-    return False
+    try:
+        rows = json.loads(output) if output.strip() else []
+        if isinstance(rows, dict):
+            rows = [rows]
+        return any(_external(row["RemoteAddress"]) for row in rows)
+    except (ValueError, TypeError, KeyError):
+        return None
 
 
 def restart_uu(log):

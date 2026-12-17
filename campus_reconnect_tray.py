@@ -990,7 +990,7 @@ class TrayApp:
             from campus_network import WindowsProbeEngine
             from campus_reconnect import PathVerifier
 
-            self._path_verifier = PathVerifier(WindowsProbeEngine())
+            self._path_verifier = PathVerifier(WindowsProbeEngine(timeout=2), timeout=(2, 3), parallel=True)
         return self._path_verifier
 
     def _build_auto_executor(self):
@@ -1009,7 +1009,7 @@ class TrayApp:
         runner = netdiag.PowerShellRunner()
         observer = NetworkObserver(runner)
         ssid = cfg.get("ssid") or "SNNU"
-        report = netdiag.collect_health(netdiag.PowerShellRunner(timeout=5))
+        report = netdiag.collect_health(netdiag.PowerShellRunner(timeout=10))
         roles = resolve_roles(report, engine._load_adapters_config())
         eth, wifi = roles.get("ethernet"), roles.get("wifi")
         args = SimpleNamespace(
@@ -1070,7 +1070,7 @@ class TrayApp:
 
         system_probe = self._last_system_probe
         cfg = self.get_config()
-        report = netdiag.collect_health(netdiag.PowerShellRunner(timeout=5))
+        report = netdiag.collect_health(netdiag.PowerShellRunner(timeout=10))
         # 网关不开放 80/443 很常见。端口探测只用于详细诊断，不参与健康判定。
         return evaluate(report, WindowsProbeEngine(timeout=2), parallel_probes=True,
                         system_probe=(lambda: system_probe) if system_probe is not None else None,
@@ -3045,8 +3045,12 @@ class TrayApp:
         awake = bool(self.config.get("lifeline_enabled", False) and not self.config.get("paused"))
         if awake != getattr(self, "_sleep_prevention", False):
             from campus_resilience_windows import set_awake
-            set_awake(awake)
-            self._sleep_prevention = awake
+            try:
+                set_awake(awake)
+            except OSError:
+                self.log.warning("电源保护设置失败，继续网络守护，下轮重试")
+            else:
+                self._sleep_prevention = awake
         if self.config.get("paused"):
             if self.state["mode"] != "paused":
                 self.set_state("paused", "监测已暂停")
@@ -3762,7 +3766,7 @@ class TrayApp:
             return BackupLinkResult(error=E_AUTH_DEVICE_LIMIT, detail=detail,
                                     repair=RepairResult(error_code=E_AUTH_DEVICE_LIMIT,
                                                         detail=detail, needs_user=True))
-        observer = NetworkObserver(PowerShellRunner(timeout=5))
+        observer = NetworkObserver(PowerShellRunner(timeout=10))
         with direct_session() as session:
             link = SnnuBackupLink(
                 ops=engine._snnu_ops(session, observer, self.log, wifi.interface,
@@ -3807,7 +3811,7 @@ class TrayApp:
 
         config = self.get_config()
         try:
-            report = netdiag.collect_wifi_binding(netdiag.PowerShellRunner(timeout=5))
+            report = netdiag.collect_wifi_binding(netdiag.PowerShellRunner(timeout=10))
         except (OSError, RuntimeError) as exc:
             raise RepairDeferred("无线网卡信息暂不可用（%s）" % exc) from exc
         wifi = resolve_roles(report, engine._load_adapters_config())["wifi"]
@@ -3817,6 +3821,7 @@ class TrayApp:
         from types import SimpleNamespace
         binding = SimpleNamespace(interface=wifi.name, if_index=wifi.if_index,
                                   source_ip=engine._wifi_source_ip(report, wifi.if_index))
+        self._last_auth_binding = (binding.if_index, binding.source_ip, binding.interface)
         if wifi_only:
             ssid, state = wifi_state(wifi.name)
             target = (config.get("ssid") or "SNNU").strip()
@@ -3862,7 +3867,7 @@ class TrayApp:
         if (current is None or current.if_index != wifi.if_index
                 or current.source_ip != wifi.source_ip):
             return None
-        report = netdiag.collect_health(netdiag.PowerShellRunner(timeout=5))
+        report = netdiag.collect_health(netdiag.PowerShellRunner(timeout=10))
         adapter = next((item for item in report.adapters
                         if item.if_index == wifi.if_index and item.name == wifi.interface), None)
         if (adapter is None or adapter.media != "wifi" or adapter.virtual is True
@@ -3946,7 +3951,7 @@ class TrayApp:
         if not allowed():
             return None
         target_ssid = (self.get_config().get("ssid") or "SNNU").strip()
-        observer = NetworkObserver(netdiag.PowerShellRunner(timeout=5))
+        observer = NetworkObserver(netdiag.PowerShellRunner(timeout=10))
 
         def current_wifi(observation, expected, report):
             if not getattr(observation, "trusted", False):
@@ -3980,7 +3985,11 @@ class TrayApp:
             wifi = getattr(snapshot, "wifi", None)
             if wifi is None:
                 return None
-            report = netdiag.collect_health(netdiag.PowerShellRunner(timeout=5))
+            original = getattr(self, "_last_auth_binding", None)
+            if original is not None and original != (wifi.if_index, wifi.source_ip, wifi.interface):
+                self.log.info("[无线会话恢复] 认证后无线地址已变化，等待新一轮认证")
+                return None
+            report = netdiag.collect_health(netdiag.PowerShellRunner(timeout=10))
             selected = current_wifi(initial, wifi, report)
             if selected is None:
                 self.log.info("[无线会话恢复] Wi-Fi 不是已确认的活动出口，保留现有会话")
@@ -4013,7 +4022,7 @@ class TrayApp:
                 if not allowed():
                     return False
                 fresh = self.snapshot_source().observe(time.monotonic())
-                current_report = netdiag.collect_health(netdiag.PowerShellRunner(timeout=5))
+                current_report = netdiag.collect_health(netdiag.PowerShellRunner(timeout=10))
                 current = current_wifi(fresh, wifi, current_report)
                 if current is None:
                     return False
@@ -4053,7 +4062,8 @@ class TrayApp:
         failed = False
         partially_online = False
         for request in (primary, alternate):
-            if request is None:
+            if request is None or (hasattr(request, "source_ip")
+                                   and not engine._valid_source_ipv4(request.source_ip)):
                 continue
             try:
                 result = verifier.verify(request)
@@ -4075,7 +4085,7 @@ class TrayApp:
             self.log.info("[三层恢复] %s 接口验证未通过：%s", request.role, result.reason)
             failed = True
         with direct_session() as session:
-            system_ok, _ = verify_internet(session, timeout=(2, 2))
+            system_ok, _ = verify_internet(session, timeout=(2, 2), stop_on_failed_gate=True)
         if system_ok:
             if self._automatic_setup_armed:
                 self._guard_proxy_health()
@@ -4185,6 +4195,15 @@ class TrayApp:
                 self._standby_auth_notified = True
                 self.notify("无线备用连接待恢复", result.detail or "无线公网未恢复，将继续检查")
 
+        def recheck_degraded():
+            # No repeat login POST during auth cooldown. Only the verified local
+            # session renewal may log in again, after its own persisted guard.
+            from campus_session_reset import is_confirmed_degraded_auth
+            previous = getattr(self, "_last_result", None)
+            if (is_confirmed_degraded_auth(previous) and getattr(self, "_last_auth_binding", None)
+                    and not getattr(previous, "needs_user", False)):
+                self._last_result = self._recover_authenticated_degraded_wifi(previous)
+
         def repair(*, wifi_only=False):
             if wifi_only:
                 result = self._repair_lifeline_wifi(wifi_only=True)
@@ -4252,6 +4271,10 @@ class TrayApp:
                 # the closure never relies on a function-local name from
                 # ``run``.
                 import campus_resilience_windows as native
+                if (native.uu_connected() is not False or self._cancelled()
+                        or not self.get_config().get("remote_restart_enabled", False)):
+                    self.log.info("[三层恢复] UU 已恢复或无法核实，取消本轮重启")
+                    return False
                 native.restart_uu(self.log.info)
             except Exception as exc:
                 self.log.warning("[三层恢复] UU 兜底重启失败：%s", type(exc).__name__)
@@ -4285,17 +4308,19 @@ class TrayApp:
                         reboot=active(native.schedule_reboot), cancel_reboot=native.cancel_reboot,
                         network_repair=active(network_repair),
                         standby_repair=active(standby_repair),
-                        wifi_only_repair=active(wifi_only_repair))
+                        wifi_only_repair=active(wifi_only_repair),
+                        recheck_degraded=active(recheck_degraded))
                     self._lifeline = RecoveryController(
                         data_directory() / "recovery.json", ops,
                         policy=RecoveryPolicy(
+                            # The first failed probe already counts towards the threshold.
                             confirmation_delay=float(interval * max(1, int(
-                                self.get_config().get("recovery_failure_threshold", 3)))),
-                            network_repair_delay=15.0,
+                                self.get_config().get("recovery_failure_threshold", 3)) - 1)),
+                            network_repair_delay=5.0,
                             repair_retry_delay=float(max(60, min(3600, int(
                                 self.get_config().get("auth_retry_cooldown", 300))))),
                             uu_observe_delay=10.0,
-                            uu_restart_delay=15.0,
+                            uu_restart_delay=5.0,
                             uu_confirmation_delay=30.0,
                             manage_system_proxy=False,
                             reboot_countdown=60.0),
