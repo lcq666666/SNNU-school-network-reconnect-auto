@@ -22,12 +22,11 @@ def read_device_limit(path, *, clock=time.time, monotonic=time.monotonic):
 
 
 class CampusRecoveryWindow:
-    """One 45-second allowance shared by all SNNU recovery steps."""
+    """One absolute deadline per attempt, with a bounded stale-session allowance."""
 
     def __init__(self, *, clock=time.monotonic):
         self.clock = clock
-        self.expires_at = None
-        self.radio_retried = False
+        self.clear()
 
     @property
     def exhausted(self):
@@ -46,6 +45,19 @@ class CampusRecoveryWindow:
                                or self.clock() >= self.expires_at + 60):
             self.clear()
 
+    def renewal_scope(self, config):
+        """Only a live attempt without a fallback can spend extra time on renewal."""
+        from campus_recovery_deadline import campus_deadline, CampusDeadlineExpired
+
+        if self.expires_at is None or self.exhausted:
+            raise CampusDeadlineExpired("本轮校园网恢复已结束")
+        if (config.get("standby_session_reset_enabled") and not self.extended
+                and not self.backup_enabled(config)):
+            # Anchor to the existing deadline. Rechecks must never renew the budget.
+            self.expires_at += 45.0
+            self.extended = True
+        return campus_deadline(self.expires_at, self.clock)
+
     def scope(self):
         from campus_recovery_deadline import campus_deadline
 
@@ -55,6 +67,7 @@ class CampusRecoveryWindow:
 
     def clear(self):
         self.expires_at = None
+        self.extended = False
         self.radio_retried = False
 
 

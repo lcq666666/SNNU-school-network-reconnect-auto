@@ -3997,6 +3997,16 @@ class TrayApp:
                 primary_ready=primary_ready, relogin=lambda: self._repair_standby_wifi(wifi),
                 enabled=allowed(), cancelled=lambda: not allowed(), log=self.log.info)
 
+    def _renew_lifeline_session(self, window, result):
+        from campus_session_reset import is_confirmed_degraded_auth
+
+        if not is_confirmed_degraded_auth(result) or getattr(result, "needs_user", False):
+            return result
+        with window.renewal_scope(self.get_config()):
+            if window.extended:
+                self.log.info("[无线会话恢复] 无可用自动备用网络，本轮含核验和重登共限 90 秒")
+            return self._recover_authenticated_degraded_wifi(result)
+
     def _recover_authenticated_degraded_wifi(self, result):
         from campus_session_reset import is_confirmed_degraded_auth
 
@@ -4132,12 +4142,20 @@ class TrayApp:
                 stage = "第二轮绑定公网验证"
                 second = self._build_path_verifier().verify(fresh_request)
                 stage = "重建前登录时间预留"
+                from campus_recovery_deadline import seconds_left
+                remaining = seconds_left()
+                if remaining is not None:
+                    self.log.info(f"[无线会话恢复] 已完成第二轮绑定验证，剩余 {remaining:.1f} 秒")
                 return has_confirmed_internet_failure(second)
 
             def relogin():
                 nonlocal stage
                 stage = "绑定无线重新登录"
-                return self._repair_active_wifi(wifi, force_login=True)
+                outcome = self._repair_active_wifi(wifi, force_login=True)
+                repair = getattr(outcome, "repair", None)
+                self.log.info(f"[无线会话恢复] 重新登录返回，认证确认={getattr(repair, 'auth_ok', None)}，"
+                              f"公网确认={getattr(repair, 'network_ok', None)}")
+                return outcome
 
             with direct_session() as session:
                 transport = WindowsProbeEngine(timeout=3).for_interface(
@@ -4582,7 +4600,7 @@ class TrayApp:
                         result = action(*args)
                 except (RepairDeferred, CampusDeadlineExpired) as exc:
                     if window.exhausted:
-                        self.log.info("[在线守护] SNNU 45 秒窗口已结束，检查备用网络")
+                        self.log.info("[在线守护] SNNU 恢复窗口已结束，检查备用网络")
                         if fallback():
                             window.clear()
                     raise RepairDeferred(str(exc)) from exc
@@ -4655,7 +4673,7 @@ class TrayApp:
             previous = getattr(self, "_last_result", None)
             if (is_confirmed_degraded_auth(previous) and getattr(self, "_last_auth_binding", None)
                     and not getattr(previous, "needs_user", False)):
-                self._last_result = self._recover_authenticated_degraded_wifi(previous)
+                self._last_result = TrayApp._renew_lifeline_session(self, window, previous)
                 if self._last_result is not previous:
                     return self._last_result
 
@@ -4665,7 +4683,7 @@ class TrayApp:
             else:
                 result = self._repair_lifeline_wifi()
             initial = result
-            result = self._recover_authenticated_degraded_wifi(result)
+            result = TrayApp._renew_lifeline_session(self, window, result)
             binding = getattr(self, "_last_auth_binding", None)
             # Only a completed renewal attempt can authorize the extra radio
             # action. An identity refusal leaves the previous session alone.
