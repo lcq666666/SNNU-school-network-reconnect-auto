@@ -34,6 +34,7 @@ tray = [
     "pystray>=0.19,<0.20",
     "pillow>=10,<12",
     "customtkinter>=5.2,<7",
+    "PySide6>=6.12,<6.13",
 ]
 # 开发 / 测试 / 静态检查
 dev = [
@@ -57,7 +58,9 @@ py-modules = ["campus_reconnect", "campus_core", "campus_windows",
               "campus_resilience_windows", "campus_update_install", "campus_session_reset",
               "campus_reconnect_tray", "campus_clash_health",
               "campus_wifi_bringup", "campus_uu_recovery", "campus_update",
-              "campus_windows_guard"]
+              "campus_windows_guard", "campus_qt_controller", "campus_qt_priority",
+              "campus_qt_settings", "campus_qt_theme", "campus_qt_ui",
+              "campus_ui_prefs", "campus_ui_state", "campus_saved_wifi"]
 
 # 说明：静态检查配置以仓库根 `ruff.toml` 为准，测试配置以 `pytest.ini` 为准
 # （避免同一份配置存在两个来源而产生分叉，F22）。

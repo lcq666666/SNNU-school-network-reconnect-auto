@@ -29,7 +29,10 @@ is_onedir = os.environ.get("CAMPUSRECONNECT_ONEDIR") == "1"
 
 datas = []
 binaries = []
-hiddenimports = ['pystray._win32']
+hiddenimports = ['pystray._win32',
+                 # Qt 主窗口只用 Core/Gui/Widgets；平台插件 qwindows 由
+                 # PyInstaller 的 PySide6 hook 收集。
+                 'PySide6.QtCore', 'PySide6.QtGui', 'PySide6.QtWidgets']
 tmp_ret = collect_all('keyring')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('pystray')
@@ -49,7 +52,16 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        # 未使用的 Qt 模块不进安装包（界面只用 Core/Gui/Widgets）。
+        'PySide6.Qt3DCore', 'PySide6.QtBluetooth', 'PySide6.QtCharts',
+        'PySide6.QtDataVisualization', 'PySide6.QtDesigner',
+        'PySide6.QtMultimedia', 'PySide6.QtPdf', 'PySide6.QtPositioning',
+        'PySide6.QtQml', 'PySide6.QtQuick', 'PySide6.QtSensors',
+        'PySide6.QtSerialPort', 'PySide6.QtSql', 'PySide6.QtTest',
+        'PySide6.QtWebChannel', 'PySide6.QtWebEngineCore',
+        'PySide6.QtWebEngineWidgets', 'PySide6.QtWebSockets',
+    ],
     noarchive=False,
     optimize=0,
 )

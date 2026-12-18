@@ -26,6 +26,14 @@ six==1.17.0
 pystray==0.19.5
 pillow==11.3.0
 customtkinter==6.0.0
+# Qt 主窗口（只用 QtCore/QtGui/QtWidgets；其余为 PySide6 元包的精确依赖，
+# 打包时在 spec 中排除未用 Qt 模块，不进安装包）
+PySide6==6.12.1
+PySide6_Addons==6.12.1
+PySide6_Essentials==6.12.1
+PySide6_Pdf==6.12.1.140
+PySide6_WebEngine==6.12.1.140
+shiboken6==6.12.1
 
 # ---- 测试 / 静态检查 ----
 pytest==8.4.2

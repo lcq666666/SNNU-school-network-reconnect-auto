@@ -19,5 +19,7 @@ keyring>=24,<26
 pystray>=0.19,<0.20
 pillow>=10,<12
 customtkinter>=5.2,<7
+# Qt 主窗口（P5 起为正式界面；PySide6 不可用时回退上面的 Tk 界面）
+PySide6>=6.12,<6.13
 # Local CPU-only recognition for numeric Portal CAPTCHA images.
 ddddocr==1.5.6

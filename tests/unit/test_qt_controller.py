@@ -318,3 +318,21 @@ def test_upgrade_preserves_config_and_theme_paths(tmp_path, monkeypatch):
         assert load_theme_mode() == old
         assert load_theme() in ("light", "dark")
     assert save_theme("auto") and load_theme_mode() == "auto"
+
+
+def test_packaging_declares_pyside6_and_collects_only_used_qt():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    requirements = (root / "requirements.txt").read_text(encoding="utf-8")
+    lock = (root / "requirements-lock.txt").read_text(encoding="utf-8")
+    spec = (root / "CampusReconnect.spec").read_text(encoding="utf-8")
+    assert "PySide6>=6.12,<6.13" in requirements
+    assert "PySide6==6.12.1" in lock
+    assert "PySide6_Essentials==6.12.1" in lock
+    for module in ("PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets"):
+        assert module in spec
+    assert "PySide6.QtWebEngineWidgets" in spec  # excluded, not collected
+    # Inno flow unchanged: user data under %LOCALAPPDATA% is preserved.
+    iss = (root / "installer" / "CampusReconnect.iss").read_text(
+        encoding="utf-8-sig")
+    assert "preserved" in iss
