@@ -779,6 +779,18 @@ def clear_credentials() -> CredentialClear:
     return credential_store().clear()
 
 
+def _notification_page(title, body) -> str:
+    """Map a notification to the Qt page its click should open."""
+    text = f"{title or ''} {body or ''}"
+    if "备用" in text and "Wi-Fi" in text:
+        return "priority"
+    if any(word in text for word in ("代理", "账号", "凭据", "更新")):
+        return "settings"
+    if any(word in text for word in ("守护", "UU", "重启", "电源", "锁屏")):
+        return "guard"
+    return "overview"
+
+
 class TrayApp:
     def __init__(self, log, *, config=None):
         self.log = log
@@ -792,6 +804,9 @@ class TrayApp:
         self.settings_win = None
         #: V0.5-5：主窗口仪表盘（惰性创建；关闭后置回 ``None``）。
         self.dashboard_win = None
+        #: P5：Qt 界面控制器（None = 旧 Tk 路径）。Qt 模式下 root 为 None，
+        #: _ui_post 队列由 QTimer 排空，绝不同时跑两个主循环。
+        self._qt_controller = None
         #: V0.5-5：最近一次**手动**验证结果（``role`` → ``PathVerificationResult``）。
         #: 只用于展示逐站明细，不参与任何判定（判定一律走整合层）。
         self.manual_verification = {}
@@ -1724,9 +1739,16 @@ class TrayApp:
 
     # ---- 主界面（仪表盘） ---- #
     def on_dashboard(self, icon=None, item=None):
-        """打开主界面：只把动作投递到 Tk 线程（网络线程不直接碰 Tk）。"""
+        """打开主界面：只把动作投递到界面线程（网络线程不直接碰界面）。
+
+        签名保持 pystray 的 (icon, item) 两参，页面跳转走 open_page。
+        """
+        controller = getattr(self, "_qt_controller", None)
+        if controller is not None:
+            self._ui_post(lambda: controller.show_page("overview"))
+            return
         if self.root is None:
-            self.log.info("无 Tk 根窗口：忽略“打开主界面”请求")
+            self.log.info("无界面根窗口：忽略“打开主界面”请求")
             return
         self._ui_post(self._open_dashboard)
 
@@ -2621,7 +2643,17 @@ class TrayApp:
             self.notify(*notify)
 
     def notify(self, title, body, *, on_click=None):
-        """发送气泡通知。注意 pystray 签名是 notify(message, title)。"""
+        """发送气泡通知。注意 pystray 签名是 notify(message, title)。
+
+        Qt 模式下未指定点击动作的通知，点击打开对应页面（代理/账号到
+        设置，守护/UU 到在线守护，备用 Wi-Fi 到网络优先级，其余概览）。
+        """
+        controller = getattr(self, "_qt_controller", None)
+        if on_click is None and controller is not None:
+            page = _notification_page(title, body)
+
+            def on_click(page=page, controller=controller):
+                self._ui_post(lambda: controller.show_page(page))
         self._notification_action = on_click
         if self.icon is None:
             return
@@ -2673,9 +2705,8 @@ class TrayApp:
     def _ui_post(self, action) -> None:
         self._ui_actions.put(action)
 
-    def _pump_ui(self):
-        if self.root is None:
-            return
+    def _drain_ui_actions(self):
+        """排空界面动作队列（Tk after 与 Qt QTimer 共用同一消费逻辑）。"""
         try:
             while True:
                 action = self._ui_actions.get_nowait()
@@ -2685,6 +2716,11 @@ class TrayApp:
                     self.log.warning("UI 动作异常:\n%s", traceback.format_exc())
         except queue.Empty:
             pass
+
+    def _pump_ui(self):
+        if self.root is None:
+            return
+        self._drain_ui_actions()
         if not self.stop_event.is_set():
             try:
                 self._ui_pump_id = self.root.after(UI_POLL_MS, self._pump_ui)
@@ -2700,15 +2736,19 @@ class TrayApp:
             self._ui_pump_id = None
 
     def _ui_ask(self, title, body, timeout=60.0):
-        """在 Tk 主线程弹一个是/否对话框并同步等待（有界，不永久等待）。"""
-        if self.root is None:
+        """在界面主线程弹一个是/否对话框并同步等待（有界，不永久等待）。"""
+        controller = getattr(self, "_qt_controller", None)
+        if self.root is None and controller is None:
             return None
         holder = {"value": None}
         done = threading.Event()
 
         def action():
             try:
-                holder["value"] = bool(messagebox.askyesno(title, body))
+                if controller is not None:
+                    holder["value"] = bool(controller.ask_yes_no(title, body))
+                else:
+                    holder["value"] = bool(messagebox.askyesno(title, body))
             except Exception:
                 holder["value"] = None
             finally:
@@ -2865,7 +2905,7 @@ class TrayApp:
             self.log.info("已有授权询问进行中，跳过重复询问")
             return None
         try:
-            if self.root is None:
+            if self.root is None and getattr(self, "_qt_controller", None) is None:
                 return None
             endpoint = self._observed_proxy_endpoint()
             if endpoint is None:
@@ -4868,7 +4908,11 @@ class TrayApp:
             except Exception as exc:
                 message = str(exc)
                 self.log.warning("[更新] 安装未完成：%s", message)
-                self._ui_post(lambda: messagebox.showerror("更新未完成", message))
+                controller = getattr(self, "_qt_controller", None)
+                if controller is not None:
+                    self._ui_post(lambda: controller._error("更新未完成", message))
+                else:
+                    self._ui_post(lambda: messagebox.showerror("更新未完成", message))
             finally:
                 self._update_install_busy.clear()
         threading.Thread(target=download, daemon=True, name="campus-download").start()
@@ -5193,12 +5237,20 @@ class TrayApp:
 
     def on_update_credentials(self, icon=None, item=None):
         """更新账号 / 密码（F11：失败保持应用可见，不崩溃）。"""
+        controller = getattr(self, "_qt_controller", None)
+        if controller is not None:
+            self._ui_post(controller.open_credentials)
+            return
         if self.root is None:
             return
         self._ui_post(self._open_credentials_dialog)
 
     def on_clear_credentials(self, icon=None, item=None):
         """清除凭据（F11）。"""
+        controller = getattr(self, "_qt_controller", None)
+        if controller is not None:
+            self._ui_post(controller.clear_credentials)
+            return
         if self.root is None:
             return
         self._ui_post(self._clear_credentials_dialog)
@@ -5212,7 +5264,10 @@ class TrayApp:
                 pass
 
     def on_settings(self, icon=None, item=None):
-        if self.root is not None:
+        controller = getattr(self, "_qt_controller", None)
+        if controller is not None:
+            self._ui_post(lambda: controller.show_page("settings"))
+        elif self.root is not None:
             self._ui_post(self._open_settings)
 
     def on_quit(self, icon=None, item=None):
@@ -5247,6 +5302,10 @@ class TrayApp:
                 self.root.after(0, self.root.destroy)
             except Exception:
                 pass
+        controller = getattr(self, "_qt_controller", None)
+        if controller is not None:
+            # 经界面队列在 Qt 线程退出事件循环；关窗本身只驻留托盘。
+            self._ui_actions.put(controller.quit_app)
         self._join_worker(3.0)
 
     def _join_worker(self, timeout: float) -> None:
@@ -5367,6 +5426,10 @@ class TrayApp:
 
     # ---------- 设置面板 ----------
     def _open_proxy_compat(self):
+        controller = getattr(self, "_qt_controller", None)
+        if controller is not None:
+            controller.open_proxy()
+            return
         from campus_proxy_ui import open_dialog
         open_dialog(self)
 
@@ -6026,25 +6089,25 @@ def _startup_check(report: Path) -> int:
             sample.save(buffer, format="PNG")
             if recognize_digits(buffer.getvalue()) != "1234":
                 raise RuntimeError("Packaged OCR self-check failed")
-        root = tk.Tk()
-        root.withdraw()
         app = TrayApp(logging.getLogger("campus.startup_check"), config=DEFAULT_CONFIG)
-        app.root = root
-        # 发布包必须能打开深色仪表盘；不走可能掩盖打包错误的 ttk 回退路径。
-        if ctk is None:
-            raise RuntimeError("CustomTkinter failed to import")
-        callback_errors = []
-        root.report_callback_exception = lambda *error: callback_errors.append(
-            "".join(traceback.format_exception(*error)))
-        app._open_dashboard_ctk()
-        # CTk 在 Windows 用延时回调恢复窗口并设置图标，必须实际跑 Tk 事件循环。
-        root.after(500, root.quit)
-        root.mainloop()
-        if callback_errors:
-            raise RuntimeError(callback_errors[0])
-        if app.dashboard_win is None or not app.dashboard_win.winfo_viewable():
-            raise RuntimeError("Dashboard window was not displayed")
-        app._close_dashboard()
+        # 发布包必须能打开 Qt 主窗口；不走可能掩盖打包错误的 Tk 回退路径。
+        # 只构造窗口验证 Qt 插件与四页渲染，不读凭据、不启动监测。
+        try:
+            from PySide6.QtWidgets import QApplication
+            from campus_qt_ui import CampusMainWindow
+        except Exception as exc:
+            raise RuntimeError(f"PySide6 failed to import: {exc}") from exc
+        qt_app = QApplication.instance() or QApplication(sys.argv)
+        window = CampusMainWindow(
+            state=app.ui_state(), version=__version__, backup_entries=(),
+            saved_wifi_candidates=(), config=dict(DEFAULT_CONFIG),
+            guard_events=())
+        window.show()
+        qt_app.processEvents()
+        if not window.isVisible():
+            raise RuntimeError("Qt main window was not displayed")
+        window.force_close()
+        qt_app.processEvents()
         report.write_text("ok\n", encoding="utf-8")
         return 0
     except Exception:
@@ -6062,6 +6125,102 @@ def _load_check(report: Path) -> int:
         return 0
     except OSError:
         return 1
+
+
+def select_ui_backend():
+    """P5：Qt 为正式窗口路径；PySide6 不可用或环境强制时回退旧 Tk。"""
+    from campus_qt_controller import select_ui_backend as _select
+    return _select()
+
+
+def build_qt_controller(app):
+    """Wire the Qt pages to this TrayApp with real system effects."""
+    from campus_qt_controller import QtController, QtDeps
+
+    def _saved_wifi():
+        from campus_saved_wifi import saved_wifi
+        return saved_wifi(engine._run_console)
+
+    def _visible_wifi():
+        from campus_saved_wifi import visible_wifi
+        interface = app.get_config().get("interface")
+        if not interface:
+            active = [item for item in engine.wifi_interfaces()
+                      if item.name]
+            interface = active[0].name if len(active) == 1 else None
+        if not interface:
+            return None
+        return visible_wifi(engine._run_console, interface)
+
+    def _proxy_inspect():
+        from campus_proxy_compat import (discover_roots, runtime_summary,
+                                         windows_compatibility)
+        from campus_proxy_ui import assessment
+        report = (windows_compatibility().inspect(discover_roots())
+                  + "\n\n" + runtime_summary())
+        online = False
+        try:
+            online = app.ui_state().overall == "HEALTHY"
+        except Exception:
+            pass
+        heading, guidance = assessment(report, online=online)
+        return heading, guidance, report
+
+    def _proxy_repair_bypass():
+        from campus_proxy_compat import windows_compatibility
+        backup = windows_compatibility().apply(None)
+        return (f"已写入并备份：{backup}\n\n"
+                "请访问校园认证页验证；完成后在托盘恢复助手监测。"
+                "PAC 与其他 VPN/TUN 请按检查结果处理。")
+
+    def _proxy_restore():
+        from campus_proxy_compat import windows_compatibility
+        compatibility = windows_compatibility()
+        backup = compatibility.latest_backup()
+        if backup is None:
+            return "没有可恢复的代理备份。"
+        compatibility.restore(backup)
+        return ("已写回备份内容。请重新检查系统代理，必要时重新启动 "
+                "Clash Verge；然后恢复助手监测。")
+
+    def _proxy_export(folder):
+        from campus_proxy_compat import export_rules
+        destination = Path(folder) / (
+            "CampusDirect-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+            + "-" + uuid.uuid4().hex[:6])
+        export_rules(destination)
+        return (f"规则已导出到：{destination}\n\n请先阅读 README.txt。"
+                "YAML 是需合并的片段，不能替换完整配置或直接作为订阅导入。")
+
+    deps = QtDeps(
+        save_config=save_config, get_autostart=get_autostart,
+        set_autostart=set_autostart,
+        autostart_foreign=autostart_foreign_command,
+        load_credentials=load_credentials,
+        save_credentials=save_credentials,
+        clear_credentials=clear_credentials,
+        saved_wifi=_saved_wifi, visible_wifi=_visible_wifi,
+        proxy_inspect=_proxy_inspect,
+        proxy_repair_bypass=_proxy_repair_bypass,
+        proxy_restore=_proxy_restore, proxy_export=_proxy_export,
+        version=__version__)
+    return QtController(app, deps)
+
+
+def _qt_show_error(title, detail) -> None:
+    from PySide6.QtWidgets import QMessageBox
+    QMessageBox.critical(None, title, detail)
+
+
+def _qt_prompt_credentials():
+    """Startup account prompt on the Qt path; returns (user, password)."""
+    from campus_qt_settings import CredentialsDialog
+    result = {}
+    dialog = CredentialsDialog()
+    dialog.submitted.connect(
+        lambda user, password: result.update(value=(user, password)))
+    dialog.exec()
+    return result.get("value")
 
 
 def main(argv=None) -> int:
@@ -6115,11 +6274,27 @@ def main(argv=None) -> int:
     if packaged and previous is not None and not autostart_matches_current():
         if not set_autostart(True):
             log.warning("旧版开机自启迁移失败")
-    root = tk.Tk()
-    root.withdraw()
-    from campus_desktop_ui import set_theme
-    from campus_ui_prefs import load_theme
-    set_theme(load_theme())
+    backend, backend_reason = select_ui_backend()
+    qt_app = None
+    root = None
+    if backend == "qt":
+        try:
+            from PySide6.QtWidgets import QApplication
+            qt_app = QApplication.instance() or QApplication(sys.argv)
+            # 关窗驻留托盘：最后一个窗口关闭不退出进程。
+            qt_app.setQuitOnLastWindowClosed(False)
+        except Exception as exc:  # noqa: BLE001 - 回退旧界面保证能启动
+            log.warning("Qt 界面启动失败，回退旧界面：%s", type(exc).__name__)
+            backend, qt_app = "tk", None
+    if backend != "qt":
+        if backend_reason:
+            log.warning("使用旧 Tk 界面：%s", backend_reason)
+        root = tk.Tk()
+        root.withdraw()
+        from campus_desktop_ui import set_theme
+        from campus_ui_prefs import load_theme
+        set_theme(load_theme())
+    log.info("界面后端：%s", backend)
     boot_config = load_config()
     if (packaged and args.background and not args.installed_launch
             and args.update_receipt is None and boot_config.get("lifeline_enabled", False)
@@ -6132,22 +6307,46 @@ def main(argv=None) -> int:
     if loaded.error_code == E_CRED_BACKEND:
         log.error("凭据后端不可用：%s", loaded.detail)
         if not args.background:
-            messagebox.showerror(APP_NAME, "凭据库不可访问：%s\n可在设置面板稍后重试。" % loaded.detail)
+            detail = "凭据库不可访问：%s\n可在设置面板稍后重试。" % loaded.detail
+            if backend == "qt":
+                _qt_show_error(APP_NAME, detail)
+            else:
+                messagebox.showerror(APP_NAME, detail)
     elif loaded.error_code == E_CRED_MISSING and not args.background:
         log.warning("尚未保存凭据，弹出账号设置窗口")
-        creds = prompt_credentials_dialog(root)
+        creds = (_qt_prompt_credentials() if backend == "qt"
+                 else prompt_credentials_dialog(root))
         if creds:
             saved = save_credentials(*creds)
             if saved.ok:
                 log.info("凭据已通过界面保存")
             else:
                 log.error("凭据保存失败：%s", saved.detail)
-                messagebox.showerror("凭据保存失败", saved.detail)
+                if backend == "qt":
+                    _qt_show_error("凭据保存失败", saved.detail)
+                else:
+                    messagebox.showerror("凭据保存失败", saved.detail)
         else:
             log.warning("未设置账号，自动重连暂不可用（可在凭据管理器中补存后重启）")
     first_install = packaged and not Path(CONFIG_FILE).exists()
     app = TrayApp(log)
     app.root = root
+    if backend == "qt":
+        try:
+            controller = build_qt_controller(app)
+            app._qt_controller = controller
+            controller.attach()
+            controller.refresh_candidates()
+        except Exception as exc:  # noqa: BLE001 - 界面失败不得拖垮守护
+            log.warning("Qt 窗口创建失败，回退旧界面：%s", type(exc).__name__)
+            app._qt_controller = None
+            backend, qt_app = "tk", None
+            root = tk.Tk()
+            root.withdraw()
+            app.root = root
+            from campus_desktop_ui import set_theme
+            from campus_ui_prefs import load_theme
+            set_theme(load_theme())
     app._interactive_start = not args.background
     if packaged:
         app.enable_automatic_setup(first_install=first_install)
@@ -6169,14 +6368,18 @@ def main(argv=None) -> int:
                      name="campus-readiness", daemon=True).start()
     threading.Thread(target=app.readiness_loop,
                      name="campus-readiness-loop", daemon=True).start()
-    app._start_ui_pump()
+    if backend != "qt":
+        app._start_ui_pump()
     app.start()
     if not args.background:
         app.on_dashboard()
     if args.update_receipt is not None:
         from campus_install import atomic_json
         atomic_json(args.update_receipt, {"version": __version__})
-    root.mainloop()
+    if backend == "qt" and qt_app is not None:
+        qt_app.exec()
+    else:
+        root.mainloop()
     log.info("托盘助手已退出")
     return 0
 

@@ -321,7 +321,7 @@ class GuardPage(QWidget):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(30, 26, 30, 30)
+        layout.setContentsMargins(30, 26, 46, 30)
         layout.setSpacing(14)
         layout.addWidget(_label("在线守护", "pageTitle"))
         layout.addWidget(_label(
@@ -390,6 +390,19 @@ class GuardPage(QWidget):
         scroll.setWidget(page)
         outer.addWidget(scroll)
 
+    def set_config(self, config: Mapping,
+                   events: Optional[Sequence[str]] = None) -> None:
+        """Refresh switch states from a controller snapshot (no commands)."""
+        self._config = dict(config or {})
+        for key, row in self.switches.items():
+            row.set_checked(bool(config_value(self._config, key)))
+        self.reboot_row.set_checked(bool(config_value(
+            self._config, "lifeline_reboot_enabled")))
+        self.session_row.set_checked(bool(config_value(
+            self._config, "standby_session_reset_enabled")))
+        if events is not None:
+            self.set_events(events)
+
     def set_events(self, events: Sequence[str]) -> None:
         self._events_label.setText(
             "\n".join(events) if events else "暂无事件记录")
@@ -439,7 +452,7 @@ class SettingsPage(QWidget):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(30, 26, 30, 30)
+        layout.setContentsMargins(30, 26, 46, 30)
         layout.setSpacing(14)
         layout.addWidget(_label("设置", "pageTitle"))
         layout.addWidget(_label(
@@ -548,9 +561,10 @@ class SettingsPage(QWidget):
             "remote_guard", "远控探测（远程保障，只读）"))
         layout.addWidget(self._switch_row(
             "remote_defer_failback", "远程会话进行中推迟自动切回"))
-        layout.addWidget(_label(
+        self._failover_label = _label(
             failover_text or "故障切换：等待首次观测", "cardNote",
-            wrap=True))
+            wrap=True)
+        layout.addWidget(self._failover_label)
         layout.addWidget(_label(
             "三层恢复、强制重启和旧会话重建在“在线守护”页的高风险区。",
             "cardNote", wrap=True))
@@ -572,9 +586,10 @@ class SettingsPage(QWidget):
 
     def _group_diag(self, status_lines: Sequence[str]) -> QFrame:
         frame, layout = self._group("诊断")
-        layout.addWidget(_label(
+        self._diag_label = _label(
             "\n".join(status_lines) if status_lines else "运行状态待确认",
-            "cardNote", wrap=True))
+            "cardNote", wrap=True)
+        layout.addWidget(self._diag_label)
         actions = (
             ("detect_now", "立即检测"),
             ("verify_ethernet", "立即验证以太网"),
@@ -615,6 +630,7 @@ class SettingsPage(QWidget):
                     value_first: bool = False) -> QWidget:
         combo = QComboBox()
         combo.setObjectName("choiceBox")
+        combo.setMinimumWidth(168)
         current = config_value(self._config, key)
         for first, second in choices:
             label, value = (second, first) if value_first else (first, second)
@@ -664,13 +680,60 @@ class SettingsPage(QWidget):
         spin.setObjectName("numberBox")
         spin.setRange(spec.minimum, spec.maximum)
         spin.setValue(int(config_value(self._config, key)))
-        spin.setFixedWidth(140)
+        spin.setFixedWidth(156)
         spin.editingFinished.connect(
             lambda k=key, s=spin: self.apply_number_text(k, s.text()))
         self._controls[key] = spin
         return self._row(spec.label, spin)
 
     # -- behaviour ---------------------------------------------------------
+    def refresh(self, config: Mapping,
+                status_lines: Optional[Sequence[str]] = None,
+                failover_text: Optional[str] = None,
+                update_text: Optional[str] = None,
+                account_label: Optional[str] = None) -> None:
+        """Refresh controls from a snapshot; never emits save commands.
+
+        A focused text/number field keeps the user's in-progress edit.
+        """
+        self._config = dict(config or {})
+        for key, control in self._controls.items():
+            value = config_value(self._config, key)
+            if isinstance(control, SwitchRow):
+                control.set_checked(bool(value))
+            elif isinstance(control, QComboBox):
+                for index in range(control.count()):
+                    if control.itemData(index) == value or (
+                            key == "failover_mode" and isinstance(value, str)
+                            and str(control.itemData(index)).upper()
+                            == value.upper()):
+                        control.blockSignals(True)
+                        control.setCurrentIndex(index)
+                        control.blockSignals(False)
+                        break
+            elif isinstance(control, QLineEdit):
+                if not control.hasFocus():
+                    control.setText(str(value or ""))
+            elif isinstance(control, QSpinBox):
+                if not control.hasFocus():
+                    try:
+                        control.setValue(int(value))
+                    except (TypeError, ValueError):
+                        pass
+        self.update_row.set_checked(bool(config_value(
+            self._config, "update_check_enabled")))
+        if status_lines is not None:
+            self._diag_label.setText(
+                "\n".join(status_lines) if status_lines else "运行状态待确认")
+        if failover_text is not None:
+            self._failover_label.setText(
+                failover_text or "故障切换：等待首次观测")
+        if update_text is not None:
+            self._update_label.setText(update_text or "更新状态待确认")
+        if account_label is not None:
+            self._account_label.setText(
+                f"当前账号：{account_label}。密码保存在 Windows 凭据管理器。")
+
     def apply_number_text(self, key: str, text: str) -> bool:
         """Validate then save; illegal values emit nothing."""
         ok, value, message = validate_number(key, text)
@@ -815,6 +878,11 @@ class ProxyCompatDialog(QDialog):
         close = _button("关闭窗口")
         close.clicked.connect(self.reject)
         layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
+
+    def set_report(self, heading: str, guidance: str, report: str) -> None:
+        self.heading_label.setText(heading)
+        self.guidance_label.setText(guidance)
+        self.report_label.setText(report or "暂无检查报告")
 
     def _toggle_report(self) -> None:
         shown = self.report_button.isChecked()

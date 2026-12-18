@@ -54,6 +54,7 @@ def test_manual_start_queues_dashboard_after_starting_tray(monkeypatch, args, op
         return_value=SingleInstanceResult(ok=True)))
     monkeypatch.setattr(tray, "load_credentials", Mock(return_value=Mock(error_code=None)))
     monkeypatch.setattr(tray, "get_autostart", lambda: False)
+    monkeypatch.setattr(tray, "select_ui_backend", lambda: ("tk", "test"))
     monkeypatch.setattr(tray.tk, "Tk", Mock())
     monkeypatch.setattr(tray.threading, "Thread", Mock())
     app = Mock(config={"remote_guard": False})

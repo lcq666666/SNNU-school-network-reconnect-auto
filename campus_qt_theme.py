@@ -128,7 +128,7 @@ def stylesheet(theme: str) -> str:
     #searchBox:focus {{ border-color: {p['accent']}; }}
     #choiceBox, #numberBox {{ background: {p['surface']};
                   color: {p['text']}; border: 1px solid {p['seg_border']};
-                  border-radius: 10px; padding: 8px 10px; }}
+                  border-radius: 10px; padding: 8px 30px 8px 10px; }}
     #choiceBox QAbstractItemView {{ background: {p['surface']};
                   color: {p['text']}; selection-background-color: {p['nav_hover']}; }}
     #toast {{ color: {p['chip_text']}; font-size: 12px; font-weight: 700; }}

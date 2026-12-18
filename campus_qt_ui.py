@@ -164,6 +164,9 @@ class CampusMainWindow(QMainWindow):
         self._effective_theme = resolve_theme(
             self._theme_mode, self._hour_provider())
         self._state = state or demo_state()
+        # P5: closing the window hides to tray; quit goes through on_quit.
+        self.close_to_tray = True
+        self._force_close = False
 
         root = QWidget()
         root_layout = QHBoxLayout(root)
@@ -458,6 +461,37 @@ class CampusMainWindow(QMainWindow):
             color = tone_color(self._effective_theme,
                                self._state.overall_tone)
             dot.setStyleSheet(f"font-size: 20px; color: {color};")
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        if self.close_to_tray and not self._force_close:
+            event.ignore()
+            self.hide()
+            return
+        super().closeEvent(event)
+
+    def force_close(self) -> None:
+        self._force_close = True
+        self.close()
+
+    def apply_snapshot(self, state=None, config=None, events=None,
+                       backup_entries=None, candidates=None,
+                       status_lines=None, failover_text=None,
+                       update_text=None, account_label=None) -> None:
+        """Feed one controller snapshot into all four pages (read-only)."""
+        if state is not None:
+            self.render(state)
+        if backup_entries is not None or candidates is not None:
+            self.priority_page.set_snapshot(
+                backup_entries if backup_entries is not None
+                else self.priority_page.entries, candidates)
+        if config is not None:
+            self.guard_page.set_config(config, events)
+            self.settings_page.refresh(
+                config, status_lines=status_lines,
+                failover_text=failover_text, update_text=update_text,
+                account_label=account_label)
+        elif events is not None:
+            self.guard_page.set_events(events)
 
     def render(self, state: UiState) -> None:
         """Render one read-only snapshot. No network or system checks."""
