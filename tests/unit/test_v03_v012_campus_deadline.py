@@ -31,6 +31,28 @@ def test_wait_uses_remaining_time_only():
     assert durations == [2]
 
 
+@pytest.mark.parametrize("backups,disabled,expected", [
+    ([], [], True), (["A"], ["A"], True), (["A"], [], False),
+])
+def test_next_scheduled_retry_after_expiry(backups, disabled, expected):
+    now = [0]
+    window = CampusRecoveryWindow(clock=lambda: now[0])
+    config = dict(backup_wifi_profiles=backups, backup_wifi_disabled=disabled,
+                  auto_switch_authorized=True, failover_mode="AUTO")
+    with window.scope():
+        assert operation_timeout(60) == 45
+    now[0] = 34
+    window.prepare_retry(config)
+    with window.scope():
+        assert operation_timeout(60) == 11
+    now[0] = 69
+    window.prepare_retry(config)
+    assert (not window.exhausted) == expected
+    now[0] = 105
+    window.prepare_retry(config)
+    assert not window.exhausted
+
+
 def test_portal_request_does_not_start_after_deadline(monkeypatch):
     import requests
     from campus_reconnect import direct_session

@@ -54,7 +54,7 @@ __all__ = [
 # 版本与取值范围
 # --------------------------------------------------------------------------- #
 #: 应用版本（唯一来源；``pyproject.toml`` 与打包版本资源均应与之一致，F22）。
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 
 SCHEMA_VERSION = 1
 
@@ -1267,13 +1267,18 @@ def repair_service(session: Any, options: RepairOptions, clock: Callable[[], flo
                        status=outcome.status, detail=outcome.detail)
 
     # 7) 公网复核（Portal 已认证但公网可能仍异常，两者独立报告）
-    for delay in (3, 5, 8):
+    # An existing session has no new login to propagate. Keep the bound
+    # recheck, leaving time for both independent stale-session checks.
+    from campus_recovery_deadline import seconds_left
+    reused = outcome.already_authenticated and seconds_left() is not None
+    for delay in ((0,) if reused else (3, 5, 8)):
         if cancelled():
             return _result(port=port, network_ok=None, auth_ok=True,
                            error_code=E_CANCELLED, retryable=False,
                            status=PortalStatus.STOPPING,
                            detail="已取消，停止等待公网恢复")
-        sleep(delay)
+        if delay:
+            sleep(delay)
         if cancelled():
             return _result(port=port, network_ok=None, auth_ok=True,
                            error_code=E_CANCELLED, retryable=False,

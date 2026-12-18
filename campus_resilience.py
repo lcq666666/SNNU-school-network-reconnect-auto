@@ -33,6 +33,19 @@ class CampusRecoveryWindow:
     def exhausted(self):
         return self.expires_at is not None and self.clock() >= self.expires_at
 
+    @staticmethod
+    def backup_enabled(config):
+        from campus_saved_wifi import enabled_profiles
+        return bool(config.get("auto_switch_authorized")
+                    and config.get("failover_mode") == "AUTO"
+                    and enabled_profiles(config))
+
+    def prepare_retry(self, config):
+        """Only a scheduled retry can start a new window after expiry."""
+        if self.exhausted and (not self.backup_enabled(config)
+                               or self.clock() >= self.expires_at + 60):
+            self.clear()
+
     def scope(self):
         from campus_recovery_deadline import campus_deadline
 
@@ -478,7 +491,7 @@ class RecoveryController:
             if not ok and self.ops.recheck_degraded:
                 self._next_degraded_check = max(now, self.clock()) + 30
             self.detail = detail
-            self.log("网络重连完成：%s" % ("已恢复" if ok else "等待后续验证"))
+            self.log("公网验证通过" if ok else "公网尚未恢复，等待下一轮复核")
         except RepairDeferred as exc:
             ok = None
             delay = min(delay, self.policy.transient_repair_retry_delay)

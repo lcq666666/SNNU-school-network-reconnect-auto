@@ -565,14 +565,14 @@ class SnnuBackupLink:
                                 force=False)
         result.stage = BackupStage.AUTH
         result.credentials_sent = True
-        self._note("出口已确认为 SNNU 接口：经绑定会话提交受控认证"
-                   "（allow_auth=True，前台上人）")
+        self._note("已确认 SNNU 接口，开始检查校园认证状态")
         try:
             repair = self.ops.repair(self.session, options)
         except Exception as exc:
             return self._fail(result, SnnuAuthError.AUTH_FAILED,
                               "认证引擎异常：%s: %s" % (type(exc).__name__, exc))
         result.repair = repair
+        result.credentials_sent = not getattr(repair, "no_login_sent", False)
         result.status = getattr(repair, "status", None)
         result.portal = PortalResolution(port=getattr(repair, "port", None),
                                          source="repair_service")

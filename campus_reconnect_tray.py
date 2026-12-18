@@ -1619,15 +1619,18 @@ class TrayApp:
         fs = getattr(self, "failover_status", None)
         failover_state = getattr(fs, "state", None)
         observation_note = ""
+        windows_egress_alias = None
         if snapshot is None:
             active_path = standby_path = failover_state = None
             observation_note = observation.reason_text if observation is not None else "等待网络采集"
         else:
-            egress = getattr(getattr(getattr(snapshot, "system", None), "egress", None),
-                             "if_index", None)
+            egress = getattr(getattr(snapshot, "system", None), "egress", None)
+            egress_index = getattr(egress, "if_index", None)
             observed = {axis.if_index: role for role in ("ethernet", "wifi")
                         if (axis := getattr(snapshot, role, None)) is not None and axis.if_index}
-            active_path = observed.get(egress)
+            active_path = observed.get(egress_index)
+            if egress_index and not getattr(egress, "error", None):
+                windows_egress_alias = getattr(egress, "interface_alias", None)
             standby_path = (next((role for role in observed.values() if role != active_path), None)
                             if active_path is not None else None)
         tick = getattr(self, "dual_path_tick", None)
@@ -1648,6 +1651,7 @@ class TrayApp:
             now=moment, ethernet=getattr(snapshot, "ethernet", None),
             wifi=getattr(snapshot, "wifi", None), verification=verification,
             active_path=active_path, standby_path=standby_path,
+            windows_egress_alias=windows_egress_alias,
             failover_state=failover_state,
             mode_label=tray_mode_label(self._current_mode()),
             monitor_label=str(worker.get("label") or ""),
@@ -4092,6 +4096,8 @@ class TrayApp:
                 return None
             return snapshot, wifi
 
+        stage = "活动网卡核对"
+        started = time.monotonic()
         try:
             initial = self.snapshot_source().observe(time.monotonic())
             if not getattr(initial, "trusted", False):
@@ -4115,6 +4121,7 @@ class TrayApp:
             if request is None:
                 self.log.info("[无线会话恢复] 缺少接口绑定所需信息，保留现有会话")
                 return None
+            stage = "首轮绑定公网验证"
             first = self._build_path_verifier().verify(request)
             if not has_confirmed_internet_failure(first):
                 self.log.info("[无线会话恢复] 首轮多目标失败证据不足，保留现有会话")
@@ -4135,6 +4142,8 @@ class TrayApp:
             del credentials
 
             def failure_still_confirmed():
+                nonlocal stage
+                stage = "二次网卡与路由核对"
                 if not allowed():
                     return False
                 fresh = self.snapshot_source().observe(time.monotonic())
@@ -4150,8 +4159,15 @@ class TrayApp:
                 fresh_request = path_request_from_snapshot(fresh_snapshot, "wifi")
                 if fresh_request is None:
                     return False
+                stage = "第二轮绑定公网验证"
                 second = self._build_path_verifier().verify(fresh_request)
+                stage = "重建前登录时间预留"
                 return has_confirmed_internet_failure(second)
+
+            def relogin():
+                nonlocal stage
+                stage = "绑定无线重新登录"
+                return self._repair_active_wifi(wifi, force_login=True)
 
             with direct_session() as session:
                 transport = WindowsProbeEngine(timeout=3).for_interface(
@@ -4161,15 +4177,17 @@ class TrayApp:
                         or not transport.bind_session(session)):
                     self.log.info("[无线会话恢复] Portal 会话未绑定到当前 Wi-Fi，保留现有会话")
                     return None
+                stage = "校园身份核对"
                 return reset_wireless_session(
                     session=session, wifi=wifi, mac=adapter.mac, account=account,
                     journal=data_directory() / "wireless-session-reset.json",
                     primary_ready=failure_still_confirmed,
-                    relogin=lambda: self._repair_active_wifi(wifi, force_login=True),
+                    relogin=relogin,
                     enabled=allowed(), cancelled=lambda: not allowed(),
                     log=self.log.info)
         except Exception as exc:
-            self.log.warning("[无线会话恢复] 本轮安全检查未完成：%s", type(exc).__name__)
+            self.log.warning(f"[无线会话恢复] {stage}未完成，已用 {time.monotonic() - started:.1f} 秒，"
+                             f"原因 {type(exc).__name__}")
             return None
 
     def _verify_lifeline_paths(self, primary, alternate, *, on_missing_evidence=None,
@@ -4542,7 +4560,7 @@ class TrayApp:
         now = time.monotonic()
         pending_campus = getattr(self, "_campus_window", None)
         fallback_due = (pending_campus is not None and pending_campus.exhausted
-                        and self.get_config().get("backup_wifi_profiles")
+                        and pending_campus.backup_enabled(self.get_config())
                         and now >= getattr(self, "_backup_retry_at", 0))
         if now < self._lifeline_next and not fallback_due:
             return
@@ -4573,14 +4591,13 @@ class TrayApp:
             window = self._campus_window = CampusRecoveryWindow(clock=time.monotonic)
 
         def fallback():
-            if not self.get_config().get("backup_wifi_profiles"):
+            if not window.backup_enabled(self.get_config()):
                 return False
             return TrayApp._try_backup_wifi(self)
 
         def campus(action):
             def run(*args):
-                if window.exhausted and time.monotonic() >= window.expires_at + 60:
-                    window.clear()
+                window.prepare_retry(self.get_config())
                 try:
                     with window.scope():
                         operation_timeout(1)

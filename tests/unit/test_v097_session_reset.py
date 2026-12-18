@@ -118,6 +118,34 @@ def test_foreign_frame_is_not_requested(monkeypatch, tmp_path):
     assert all("other.invalid" not in item["url"] for item in session.calls)
 
 
+def test_implicit_row_end_and_ambiguous_devices(monkeypatch, tmp_path):
+    reset, session, args, calls = setup_reset(monkeypatch, tmp_path)
+    url = "http://202.117.144.205/zili/auth_my_state.php?test=1"
+    row = "<tr><td>10.0.0.2<td>10:11:12:13:14:15"
+    logs = []
+    session.route(url, FakeResponse(200, "<table>" + row + row + "</table>"))
+    assert reset(**args, log=logs.append) is None
+    assert not calls and any("多条" in msg for msg in logs)
+    assert all("10.0.0.2" not in msg and "10:11" not in msg for msg in logs)
+    session.route(url, FakeResponse(200, "<table>" + row + "</table>"))
+    assert reset(**args) == "restored"
+
+
+@pytest.mark.parametrize("elapsed,expected", [(39, False), (23, True)])
+def test_replay_login_reserve(monkeypatch, tmp_path, elapsed, expected):
+    from campus_recovery_deadline import CampusDeadlineExpired, campus_deadline
+
+    reset, session, args, calls = setup_reset(monkeypatch, tmp_path)
+    with campus_deadline(45, clock=lambda: elapsed):
+        if expected:
+            assert reset(**args) == "restored"
+        else:
+            with pytest.raises(CampusDeadlineExpired):
+                reset(**args)
+    assert bool(calls) == expected
+    assert any(item["url"].endswith("/logoff") for item in session.calls) == expected
+
+
 def test_pause_during_primary_verification_prevents_logout(monkeypatch, tmp_path):
     reset, session, args, calls = setup_reset(monkeypatch, tmp_path)
     paused = [False]

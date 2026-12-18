@@ -49,10 +49,15 @@ class _Page(HTMLParser):
         if tag == "iframe":
             self.frames.append(values.get("src", ""))
         if tag == "tr":
+            self._finish_row()
             self.row = []
 
     def handle_endtag(self, tag):
-        if tag == "tr" and self.row is not None:
+        if tag in ("tr", "table", "tbody", "tfoot", "thead"):
+            self._finish_row()
+
+    def _finish_row(self):
+        if self.row is not None:
             self.rows.append(" ".join(self.row))
             self.row = None
 
@@ -92,6 +97,7 @@ def _identity_matches(session, base, wifi, mac, account, log=lambda message: Non
     if len(expected_mac) != 12 or expected_mac in {"000000000000", "ffffffffffff"}:
         log("无线身份复核：本机硬件地址无效")
         return False
+    pages = rows = matching_ips = matches = 0
     for src in page.frames:
         url = urljoin(base + "/snnuportal/userstatus.jsp", src)
         parsed = urlsplit(url)
@@ -103,18 +109,33 @@ def _identity_matches(session, base, wifi, mac, account, log=lambda message: Non
         backend = _read(session, url)
         if not backend:
             continue
+        pages += 1
         details = _Page()
         details.feed(backend)
         for row in details.rows:
+            rows += 1
             ips = re.findall(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])", row)
             macs = re.findall(
                 r"(?<![0-9a-f:.-])(?:(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}|"
                 r"(?:[0-9a-f]{4}[.]){2}[0-9a-f]{4}|[0-9a-f]{12})(?![0-9a-f:.-])",
                 row, re.I)
-            if ips == [wifi.source_ip] and len(macs) == 1 and (
-                    re.sub(r"[:.-]", "", macs[0].lower()) == expected_mac):
-                return True
-    log("无线身份复核：未找到唯一匹配的本机 IP 和 MAC 记录")
+            if wifi.source_ip in ips:
+                matching_ips += 1
+                if ips == [wifi.source_ip] and len(macs) == 1 and (
+                        re.sub(r"[:.-]", "", macs[0].lower()) == expected_mac):
+                    matches += 1
+    if matches == matching_ips == 1:
+        return True
+    if not pages:
+        log("无线身份复核：未取得受信任的设备详情页")
+    elif not rows:
+        log("无线身份复核：设备详情页未解析出表格行")
+    elif not matching_ips:
+        log(f"无线身份复核：{rows} 行中未找到本机 IP")
+    elif matching_ips > 1:
+        log(f"无线身份复核：本机 IP 对应多条记录（{matching_ips} 行）")
+    else:
+        log("无线身份复核：设备行地址不唯一或 MAC 不匹配")
     return False
 
 
@@ -157,7 +178,10 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
         if not _identity_matches(session, base, wifi, mac, account, log):
             log("无线 IP、MAC 或账号未能与校园记录核对，保留现有会话")
             return None
-        if cancelled() or not primary_ready():
+        if cancelled():
+            return None
+        if not primary_ready():
+            log("无线会话恢复：第二轮验证未满足重建条件，保留现有会话")
             return None
         if cancelled():
             return None

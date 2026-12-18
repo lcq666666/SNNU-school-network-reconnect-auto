@@ -91,6 +91,22 @@ def test_qt_theme_switching_and_auto(qapp):
         window.close()
 
 
+def test_qt_overview_distinguishes_windows_route_from_physical_egress(qapp):
+    from campus_ui_state import UiState
+
+    window, _saved = _window(qapp)
+    try:
+        kicker = window._overview_widgets["kicker"]
+        window.render(UiState(windows_egress_alias="Meta"))
+        assert kicker.text() == "Windows 选路 · Meta（物理出口待确认）"
+        window.render(UiState(active_path="wifi", windows_egress_alias="WLAN"))
+        assert kicker.text() == "当前出口 · SNNU WI-FI"
+        window.render(UiState())
+        assert kicker.text() == "当前出口 · 待确认"
+    finally:
+        window.force_close()
+
+
 def test_qt_overview_renders_snapshot_and_emits_commands(qapp):
     from campus_qt_ui import demo_state
     from campus_ui_state import OVERALL_OFFLINE, UiState

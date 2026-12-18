@@ -124,3 +124,17 @@ def test_service_authenticated_but_degraded():
     assert result.network_ok is False
     assert result.status is PortalStatus.AUTHENTICATED_DEGRADED
     assert captured["sleeps"] == [3, 5, 8]
+
+
+def test_existing_session_under_deadline():
+    from campus_recovery_deadline import campus_deadline
+
+    with campus_deadline(45, clock=lambda: 10):
+        existing = LoginOutcome(True, "已在线", already_authenticated=True)
+        result, calls = _run(login=existing)
+        assert result.status is PortalStatus.AUTHENTICATED_DEGRADED
+        assert result.no_login_sent and calls["sleeps"] == []
+        online, _ = _run(login=existing, probe=[(False, ""), (True, "ok")])
+        assert online.network_ok
+        _, fresh = _run(login=(True, "new login"))
+        assert fresh["sleeps"] == [3, 5, 8]

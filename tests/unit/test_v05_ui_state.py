@@ -465,6 +465,22 @@ def test_tray_shows_observed_wifi_egress_in_monitor_mode(monkeypatch):
     assert next(step for step in state.pipeline if step.key == "route").detail == "当前出口：Wi-Fi"
 
 
+def test_tray_reports_tunnel_alias_without_claiming_a_physical_egress(monkeypatch):
+    app = _make_app(monkeypatch)
+    observed = snapshot(D, H, 55)
+    observed.system.egress.interface_alias = "Meta"
+    app.last_observation = ObservationResult(snapshot=observed, trusted=True)
+    state = app.ui_state(now=100.0)
+
+    assert state.active_path is None
+    assert state.standby_path is None
+    assert state.windows_egress_alias == "Meta"
+    assert state.step("route").status == ui.STEP_PENDING
+
+    app.last_observation = ObservationResult(snapshot=observed, reason="COLLECT_TIMEOUT")
+    assert app.ui_state(now=100.0).windows_egress_alias is None
+
+
 def test_ui53_status_changes_do_not_block_or_raise(monkeypatch):
     """状态在两次取样之间变化：映射如实反映，且不抛错、不阻塞。"""
     app = _make_app(monkeypatch)

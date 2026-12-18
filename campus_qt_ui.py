@@ -147,7 +147,7 @@ class CampusMainWindow(QMainWindow):
         *,
         persist_theme: Callable[[str], bool] = save_theme,
         hour_provider: Callable[[], int] = lambda: datetime.now().hour,
-        version: str = "0.12.0",
+        version: str = "0.13.0",
         backup_entries=None,
         saved_wifi_candidates=None,
         config=None,
@@ -305,7 +305,8 @@ class CampusMainWindow(QMainWindow):
         hero_layout = QVBoxLayout(hero)
         hero_layout.setContentsMargins(24, 22, 24, 22)
         hero_layout.setSpacing(6)
-        kicker = _label("", "heroKicker")
+        kicker = _label("", "heroKicker", wrap=True)
+        kicker.setTextFormat(Qt.TextFormat.PlainText)
         big_row = QHBoxLayout()
         dot = _label("●", "heroDot")
         dot.setStyleSheet("font-size: 20px;")
@@ -497,9 +498,12 @@ class CampusMainWindow(QMainWindow):
         """Render one read-only snapshot. No network or system checks."""
         self._state = state
         widgets = self._overview_widgets
-        active = {"ethernet": "有线", "wifi": "SNNU WI-FI"}.get(
-            state.active_path or "", "待确认")
-        widgets["kicker"].setText(f"当前出口 · {active}")
+        active = {"ethernet": "有线", "wifi": "SNNU WI-FI"}.get(state.active_path)
+        if not active and state.windows_egress_alias:
+            route_text = f"Windows 选路 · {state.windows_egress_alias}（物理出口待确认）"
+        else:
+            route_text = f"当前出口 · {active or '待确认'}"
+        widgets["kicker"].setText(route_text)
         widgets["big"].setText(state.overall_label)
         widgets["text"].setText(state.headline or "等待首次检测结果")
         self._paint_status_dot()

@@ -96,7 +96,7 @@ class QtDeps:
     proxy_repair_bypass: Callable[[], str]
     proxy_restore: Callable[[], str]
     proxy_export: Callable[[str], str]
-    version: str = "0.12.0"
+    version: str = "0.13.0"
 
 
 class QtController:

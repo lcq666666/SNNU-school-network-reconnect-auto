@@ -401,6 +401,7 @@ class UiState:
     events: Tuple[str, ...] = ()
     warnings: Tuple[str, ...] = ()
     verification_roles: Tuple[str, ...] = ()
+    windows_egress_alias: Optional[str] = None
 
     @property
     def overall_label(self) -> str:
@@ -433,6 +434,7 @@ class UiState:
             "overall_label": self.overall_label,
             "headline": self.headline,
             "active_path": self.active_path,
+            "windows_egress_alias": self.windows_egress_alias,
             "standby_path": self.standby_path,
             "mode_label": self.mode_label,
             "monitor_label": self.monitor_label,
@@ -661,6 +663,7 @@ def build_ui_state(*, now: float, ethernet: Any = None, wifi: Any = None,
                    verification: Optional[Mapping[str, Any]] = None,
                    active_path: Optional[str] = None,
                    standby_path: Optional[str] = None,
+                   windows_egress_alias: Optional[str] = None,
                    failover_state: Any = None,
                    mode_label: str = "", monitor_label: str = "",
                    observation_note: str = "",
@@ -711,6 +714,7 @@ def build_ui_state(*, now: float, ethernet: Any = None, wifi: Any = None,
                                                verification=records, now=now, max_age=max_age,
                                                monitor_alive=monitor_alive, overall=overall),
         active_path=active_path, standby_path=standby_path,
+        windows_egress_alias=windows_egress_alias,
         mode_label=mode_label, monitor_label=monitor_label,
         network_epoch=int(network_epoch),
         ethernet=build_path_card(

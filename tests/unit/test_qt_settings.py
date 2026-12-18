@@ -7,6 +7,8 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit
 
 from campus_qt_settings import (
@@ -72,6 +74,7 @@ def test_guard_switches_emit_save_and_log(app):
     page.command_requested.emit("open_log", None)
     assert seen[-1] == ("open_log", None)
     assert page.reboot_row.is_checked() is False
+    assert page.session_row.is_checked() is True
 
 
 def test_settings_illegal_number_emits_nothing(app):
@@ -84,6 +87,47 @@ def test_settings_illegal_number_emits_nothing(app):
     assert "未保存" in page.toast.text()
     assert page.apply_number_text("interval", "20") is True
     assert seen == [("save_settings", {"interval": 20})]
+
+
+@pytest.mark.parametrize(("text", "commit_key"), [
+    ("999", Qt.Key.Key_Return),
+    ("abc", Qt.Key.Key_Tab),
+    ("", Qt.Key.Key_Return),
+    ("999", Qt.Key.Key_Up),
+])
+def test_settings_rejects_entire_invalid_keyboard_edit(app, text, commit_key):
+    page = SettingsPage({"interval": 15})
+    page.set_advanced_visible(True)
+    page.show()
+    app.processEvents()
+    spin = page._controls["interval"]
+    edits = []
+    page.command_requested.connect(lambda command, payload: edits.append((command, payload)))
+    try:
+        spin.setFocus()
+        spin.selectAll()
+        if text:
+            QTest.keyClicks(spin.lineEdit(), text)
+        else:
+            QTest.keyClick(spin.lineEdit(), Qt.Key.Key_Backspace)
+        page.refresh({"interval": 15})
+        assert spin.text() == text
+
+        QTest.keyClick(spin.lineEdit(), commit_key)
+        app.processEvents()
+        assert edits == []
+        assert spin.text() == "15"
+        assert "未保存" in page.toast.text()
+
+        spin.setFocus()
+        spin.selectAll()
+        QTest.keyClicks(spin.lineEdit(), "20")
+        QTest.keyClick(spin.lineEdit(), Qt.Key.Key_Up)
+        QTest.keyClick(spin.lineEdit(), Qt.Key.Key_Return)
+        assert edits == [("save_settings", {"interval": 21})]
+        assert spin.text() == "21"
+    finally:
+        page.close()
 
 
 def test_settings_advanced_toggle_and_daily(app):

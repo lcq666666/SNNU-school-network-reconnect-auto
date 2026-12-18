@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Mapping, Optional, Sequence
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QValidator
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -113,7 +114,7 @@ SETTINGS_SPEC = (
                 "恢复", "在线守护 · 高风险区", "action"),
     SettingSpec("standby_session_reset_enabled",
                 "无线持续无法上网时，允许断开本机校园无线会话后重新登录",
-                "恢复", "在线守护 · 高风险区", "switch", False),
+                "恢复", "在线守护 · 高风险区", "switch", True),
     # UU Remote
     SettingSpec("remote_restart_enabled",
                 "网络恢复且接口受限验证通过后，自动清退重启 UU 远程（默认关闭）",
@@ -294,6 +295,44 @@ class SwitchRow(QWidget):
         return self.button.isChecked()
 
 
+class _NumberSpinBox(QSpinBox):
+    """Keep the entire edit available for settings validation."""
+
+    submitted = Signal(str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._draft: Optional[str] = None
+        self.setKeyboardTracking(False)
+        self.lineEdit().textEdited.connect(self._remember_edit)
+        self.editingFinished.connect(self._submit)
+
+    def validate(self, text: str, pos: int):
+        state, text, pos = super().validate(text, pos)
+        # Qt normally drops invalid keystrokes, so e.g. 999 becomes 99.
+        if state == QValidator.State.Invalid:
+            state = QValidator.State.Intermediate
+        return state, text, pos
+
+    def _remember_edit(self, text: str) -> None:
+        self._draft = text
+
+    def _submit(self) -> None:
+        # Qt can restore the previous display text before editingFinished.
+        draft, self._draft = self._draft, None
+        if draft is not None:
+            self.submitted.emit(draft)
+
+    def stepBy(self, steps: int) -> None:  # noqa: N802 - Qt naming
+        if (self._draft is not None
+                and super().validate(self._draft, len(self._draft))[0]
+                != QValidator.State.Acceptable):
+            self._submit()
+            return
+        super().stepBy(steps)
+        self._draft = self.text()
+
+
 class GuardPage(QWidget):
     """在线守护：四个日常开关、事件时间线、高风险区。"""
 
@@ -355,10 +394,11 @@ class GuardPage(QWidget):
         self.set_events(events)
 
         frame, frame_layout = _card()
-        frame_layout.addWidget(_label("高风险恢复（默认关闭）", "sectionTitle"))
+        frame_layout.addWidget(_label("高风险恢复", "sectionTitle"))
         frame_layout.addWidget(_label(
-            "下面三项会重启电脑、改自动登录或断开校园无线会话，"
-            "只在你明确需要时开启。", "cardNote", wrap=True))
+            "强制重启默认关闭，自动登录和锁屏需单独设置。"
+            "校园无线旧会话重建沿用旧版默认开启，只在确认故障且核对本机账号与网卡后执行。",
+            "cardNote", wrap=True))
         self.reboot_row = SwitchRow(
             "允许锁屏时在故障持续15分钟后重启电脑",
             "连续故障 15 分钟后 60 秒倒计时强制重启，每 6 小时最多一次。",
@@ -676,13 +716,12 @@ class SettingsPage(QWidget):
 
     def _number_row(self, key: str) -> QWidget:
         spec = SPEC_BY_KEY[key]
-        spin = QSpinBox()
+        spin = _NumberSpinBox()
         spin.setObjectName("numberBox")
         spin.setRange(spec.minimum, spec.maximum)
         spin.setValue(int(config_value(self._config, key)))
         spin.setFixedWidth(156)
-        spin.editingFinished.connect(
-            lambda k=key, s=spin: self.apply_number_text(k, s.text()))
+        spin.submitted.connect(lambda text, k=key: self.apply_number_text(k, text))
         self._controls[key] = spin
         return self._row(spec.label, spin)
 
@@ -737,11 +776,11 @@ class SettingsPage(QWidget):
     def apply_number_text(self, key: str, text: str) -> bool:
         """Validate then save; illegal values emit nothing."""
         ok, value, message = validate_number(key, text)
+        spin = self._controls.get(key)
+        if isinstance(spin, QSpinBox):
+            spin.setValue(value if ok else int(config_value(self._config, key)))
         if not ok:
             self.toast.setText(message + "，未保存。")
-            spin = self._controls.get(key)
-            if isinstance(spin, QSpinBox):
-                spin.setValue(int(config_value(self._config, key)))
             return False
         self._save(key, value, f"{SPEC_BY_KEY[key].label}已保存。")
         return True
