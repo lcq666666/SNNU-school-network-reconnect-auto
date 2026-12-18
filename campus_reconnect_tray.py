@@ -279,6 +279,7 @@ DEFAULT_CONFIG = {
     "backup_wifi_profiles": [],
     "backup_wifi_disabled": [],
     "allow_manual_proxy_recovery": False,
+    "auto_wifi_radio_enabled": False,
     "lock_after_autologon": True,
     "autologon_prompted": False,
     "update_check_enabled": True,  # 启动 15 秒后首次检查，失败 5 分钟重试
@@ -602,6 +603,7 @@ def load_config() -> dict:
     cfg["backup_wifi_disabled"] = [name for name in clean_order(raw.get("backup_wifi_disabled"))
                                    if name in cfg["backup_wifi_profiles"]]
     cfg["allow_manual_proxy_recovery"] = raw.get("allow_manual_proxy_recovery") is True
+    cfg["auto_wifi_radio_enabled"] = raw.get("auto_wifi_radio_enabled") is True
     if not result.ok:
         logger = logging.getLogger("campus")
         for issue in result.issues:
@@ -3851,6 +3853,8 @@ class TrayApp:
 
         observer = NetworkObserver(PowerShellRunner(timeout=10))
         with direct_session() as session:
+            if not standby and cfg.get("auto_wifi_radio_enabled") is True:
+                session.hooks["response"].append(self._note_portal_post)
             link = SnnuBackupLink(
                 ops=engine._snnu_ops(session, observer, self.log, wifi.interface,
                                      require_web=True, force_login=force_login,
@@ -3889,6 +3893,14 @@ class TrayApp:
             self.notify("无线备用连接待恢复", result.detail or "校园认证未完成，请检查账号或打开登录页")
         return result
 
+    def _note_portal_post(self, response, **kwargs):
+        from urllib.parse import urlsplit
+
+        request = response.request
+        if request.method == "POST" and urlsplit(request.url).hostname == "202.117.144.205":
+            self.log.info("[无线恢复] 校园认证 POST 收到 HTTP %s，等待认证及公网验证",
+                          response.status_code)
+
     def _repair_active_wifi(self, wifi, *, force_login=False):
         return self._repair_standby_wifi(wifi, standby=False, force_login=force_login)
 
@@ -3906,6 +3918,19 @@ class TrayApp:
         if (wifi is None or wifi.virtual is True or wifi.media != "wifi"
                 or (config.get("interface") and config["interface"] != wifi.name)):
             raise RepairDeferred("尚未确认目标无线网卡")
+        if config.get("auto_wifi_radio_enabled") is True and config.get("lifeline_enabled"):
+            from campus_wifi_radio import restore_link
+            if restore_link(self, wifi):
+                try:
+                    report = netdiag.collect_wifi_binding(netdiag.PowerShellRunner(timeout=10))
+                except (OSError, RuntimeError) as exc:
+                    raise RepairDeferred("打开 Wi-Fi 后无法刷新网卡信息") from exc
+                fresh = resolve_roles(report, engine._load_adapters_config())["wifi"]
+                if (fresh is None or fresh.guid != wifi.guid or fresh.if_index != wifi.if_index
+                        or fresh.name != wifi.name or fresh.virtual is not False
+                        or self._cancelled()):
+                    raise RepairDeferred("打开 Wi-Fi 后网卡标识变化，未提交认证")
+                wifi_only = True
         from types import SimpleNamespace
         binding = SimpleNamespace(interface=wifi.name, if_index=wifi.if_index,
                                   source_ip=engine._wifi_source_ip(report, wifi.if_index))
@@ -3928,6 +3953,9 @@ class TrayApp:
             result = self._repair_standby_wifi(binding, standby=False, reconnect_wifi=False)
         else:
             result = self._repair_active_wifi(binding)
+        if config.get("auto_wifi_radio_enabled") is True and result.repair is not None:
+            self.log.info("[无线恢复] 校园检查结束，未提交登录=%s，认证确认=%s，公网确认=%s",
+                          result.repair.no_login_sent, result.repair.auth_ok, result.repair.network_ok)
         if result.repair is None and result.error in (
                 SnnuAuthError.AUTH_PATH_UNCONFIRMED.value, SnnuAuthError.NO_IP.value,
                 SnnuAuthError.LINK_NOT_ASSOCIATED.value, SnnuAuthError.WIFI_RECONNECT_FAILED.value,

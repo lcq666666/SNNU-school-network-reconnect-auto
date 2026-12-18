@@ -92,6 +92,8 @@ SETTINGS_SPEC = (
                 "网络", "设置 · 高级/网络", "number", 8, 3, 60),
     SettingSpec("snapshot_interval", "采集最小间隔（秒）",
                 "网络", "设置 · 高级/网络", "number", 5, 1, 60),
+    SettingSpec("auto_wifi_radio_enabled", "断网时自动打开 Wi-Fi",
+                "网络", "在线守护 · 日常开关", "switch", False),
     SettingSpec("allow_manual_proxy_recovery",
                 "确认故障后允许临时关闭 Windows 系统代理",
                 "网络", "在线守护 · 日常开关", "switch", False),
@@ -160,7 +162,7 @@ OLD_SAVE_KEYS = frozenset({
     "remote_defer_failback", "remote_restart_enabled",
     "remote_restart_cooldown", "snapshot_max_age", "snapshot_timeout",
     "snapshot_interval", "update_check_enabled",
-    "allow_manual_proxy_recovery", "lifeline_enabled",
+    "allow_manual_proxy_recovery", "lifeline_enabled", "auto_wifi_radio_enabled",
     "lifeline_reboot_enabled", "standby_session_reset_enabled",
 })
 
@@ -334,7 +336,7 @@ class _NumberSpinBox(QSpinBox):
 
 
 class GuardPage(QWidget):
-    """在线守护：四个日常开关、事件时间线、高风险区。"""
+    """在线守护：日常开关、事件时间线、高风险区。"""
 
     command_requested = Signal(str, object)
 
@@ -342,6 +344,8 @@ class GuardPage(QWidget):
         ("lifeline_enabled", "保持在线",
          "自动检测、认证、切换备用网络并恢复 UU。"),
         ("autostart", "开机自启", "登录 Windows 后自动开始守护。"),
+        ("auto_wifi_radio_enabled", "断网时自动打开 Wi-Fi",
+         "保持在线时生效。会重新打开手动关闭的 Wi-Fi，使用已保存的校园网配置。"),
         ("allow_manual_proxy_recovery", "代理故障时临时关闭系统代理",
          "确认故障后才临时关闭，恢复后还原原值。"),
         ("remote_restart_enabled", "网络恢复后唤起 UU",
