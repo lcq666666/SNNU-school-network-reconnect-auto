@@ -302,7 +302,7 @@ class RecoveryController:
             self.state.update(stage="uu_wait",
                               next_action=now + self.policy.uu_confirmation_delay)
             self.save()
-            self.log("网络恢复后 UU 兜底：网络已确认恢复，UU 仍未建立外连，才重启 UU")
+            self.log("网络恢复后 UU 兜底：网络已确认恢复，UU 仍未建立外连，复核能否无清退唤起")
             attempted = self.ops.restart_uu()
             if attempted is False:
                 # A disabled/cooldown-limited fallback is not a successful

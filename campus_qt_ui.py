@@ -147,7 +147,7 @@ class CampusMainWindow(QMainWindow):
         *,
         persist_theme: Callable[[str], bool] = save_theme,
         hour_provider: Callable[[], int] = lambda: datetime.now().hour,
-        version: str = "0.13.0",
+        version: str = "0.13.1",
         backup_entries=None,
         saved_wifi_candidates=None,
         config=None,
@@ -383,8 +383,8 @@ class CampusMainWindow(QMainWindow):
             ("开机自启", "登录 Windows 后自动开始守护。", "已开启"),
             ("代理故障时临时关闭系统代理",
              "确认直连可用且故障来自代理后才处理，恢复后还原原值。", "已开启"),
-            ("网络恢复后重启 UU",
-             "只处理当前用户的 UU 程序，不动系统服务。", "未开启"),
+            ("网络恢复后唤起 UU",
+             "仅尝试唤起，不关闭进程或重启服务。", "未开启"),
         )
         for title, note, action in rows:
             layout.addWidget(self._static_row(title, note, action))

@@ -247,7 +247,7 @@ DEFAULT_CONFIG = {
     "remote_guard": True,             # 远控探测与远程会话敏感期（只读，默认开启）
     "remote_defer_failback": True,    # 远程会话敏感期推迟自动切回（默认开启）
     "remote_probe_interval": 30,      # 远控探测最小间隔秒数（节流）
-    # ---- V0.4-3：确认在线后清退重启 UU 远程（方案 §3.3）----
+    # ---- V0.4-3：确认在线后唤起 UU 远程（方案 §3.3）----
     "remote_restart_enabled": False,  # **默认关闭**：不主动调用即零副作用
     "remote_restart_cooldown": 300,   # 两次真实清退最小间隔秒数
     # ---- V0.11：断链恢复 SLA 与独立任务计划守护 ----
@@ -448,7 +448,7 @@ def _read_snapshot_keys(text: str) -> dict:
 
 
 def _read_remote_app_keys(text: str) -> dict:
-    """读取 V0.4-3「确认在线后清退重启 UU 远程」两键（非法值一律回退安全默认）。
+    """读取 V0.4-3「确认在线后唤起 UU 远程」两键（非法值一律回退安全默认）。
 
     与 P6/P7 的读取器分开实现，保持既有读取器返回值稳定（既有测试按整字典断言）：
     - ``remote_restart_enabled``：非 bool ⇒ **False**（默认关闭，fail-closed）；
@@ -1294,7 +1294,7 @@ class TrayApp:
                          name="campus-path-verify").start()
 
     def _uu_recovery_after_verification(self, follow, verification):
-        """恢复流水线的**最后一步**：验证通过 ⇒ 清退重启 UU 远程（默认关闭）。"""
+        """恢复流水线的**最后一步**：验证通过 ⇒ 无清退唤起 UU 远程（默认关闭）。"""
         if self.get_config().get("lifeline_enabled", False):
             return  # online guard owns recovery; interface checks only supply evidence
         request = getattr(follow, "uu_request", None)
@@ -1327,7 +1327,7 @@ class TrayApp:
         self._uu_recovery_async(request, verification)
 
     def _uu_recovery_async(self, request, verification):
-        """后台执行一次「验证通过后的 UU 恢复」（复用 V0.5-3 与既有冷退能力）。"""
+        """后台执行一次「验证通过后的 UU 恢复」（仅唤起）。"""
         busy = getattr(self, "_uu_recovery_busy", None)
         if busy is None:
             busy = self._uu_recovery_busy = threading.Event()
@@ -1335,14 +1335,6 @@ class TrayApp:
             self.log.info("[恢复] 已有 UU 恢复在途：本次跳过")
             return
         busy.set()
-        try:
-            ops = self._get_remote_app_ops()
-            guard = self._get_restart_guard()
-            ledger = self._uu_recovery_ledger()
-        except Exception as exc:       # 能力构建失败不得影响监测线程
-            busy.clear()
-            self.log.warning("[恢复] UU 清退能力不可用：%s", type(exc).__name__)
-            return
         controller = self.dual_path
         verify_gate = controller.build_recheck(request.active_path)
 
@@ -1356,36 +1348,15 @@ class TrayApp:
 
         def _run():
             try:
-                from campus_remote_app import restart_after_verified_recovery
-
                 self._timeline_uu_started(request)
-                try:
-                    from campus_remote_app import discover as _discover2
-
-                    _status_before = _discover2(ops)
-                except Exception:
-                    _status_before = None
-                outcome = restart_after_verified_recovery(
-                    ops, active_path=request.active_path,
-                    network_epoch=request.network_epoch, verification=verification,
-                    reason=request.reason, enabled=True, guard=guard,
-                    ledger=ledger, recheck=recheck)
-                if outcome.restarted:
-                    self.log.info("[恢复] UU 远程已清退重启：%s", outcome.detail)
-                    self.notify("UU 远程已重启",
-                                "网络恢复且接口受限验证通过：已清退重启 UU 远程后台")
-                elif outcome.ok:
-                    self.log.info("[恢复] UU 远程无需重启：%s", outcome.detail)
-                else:
-                    self.log.warning("[恢复] UU 远程未重启：%s（%s）",
-                                     outcome.detail, outcome.action)
-                    self.notify("UU 远程未重启", outcome.detail)
-                self._timeline_uu_outcome(outcome)
-                controller.note_uu_outcome(bool(outcome.restarted),
-                                           detail=outcome.detail)
-                if outcome.restarted and not outcome.alive \
-                        and _status_before is not None:
-                    self._schedule_uu_tier2_check(ops, _status_before)
+                sent = (verification.allows_recovery and
+                        self._wake_policy().attempt(self, recheck, sustained=False))
+                if sent:
+                    self._uu_recovery_ledger().consume(request.network_epoch)
+                detail = "已请求唤起，外连待确认" if sent else "未唤起，保留现有进程"
+                self._timeline_uu_outcome(restarted=False, ok=sent,
+                                          action="wake", detail=detail)
+                controller.note_uu_outcome(False, detail=detail)
             except Exception as exc:       # 清退不得影响监测主流程（防御性边界）
                 self.log.warning("[恢复] UU 远程恢复异常：%s", type(exc).__name__)
                 controller.note_uu_outcome(
@@ -2354,17 +2325,16 @@ class TrayApp:
         self.apply_defer_failback(
             not bool(self.config.get("remote_defer_failback", True)))
 
-    # ---------- V0.4-3：确认在线后清退重启 UU 远程 ----------
+    # ---------- V0.4-3：确认在线后唤起 UU 远程 ----------
     def apply_remote_restart(self, enabled: bool) -> bool:
-        """开关「确认在线后清退重启 UU 远程后台」（方案 §3.3，**默认关闭**）。"""
+        """开关「确认在线后唤起 UU 远程后台」（方案 §3.3，**默认关闭**）。"""
         value = bool(enabled)
         self.update_config({"remote_restart_enabled": value})
         if not save_config(self.config):
-            self.notify("保存失败", "UU 远程重启设置未能写入配置（已保留原文件）")
-        self.notify("连上后重启 UU 远程已%s" % ("开启" if value else "关闭"),
-                    "确认**真的**连上（连接后上网校验通过）后，清退用户态 "
-                    "GameViewer 进程并按自启项重启（不动服务）"
-                    if value else "不再自动清退 UU 远程后台")
+            self.notify("保存失败", "UU 远程唤起设置未能写入配置（已保留原文件）")
+        self.notify("连上后唤起 UU 远程已%s" % ("开启" if value else "关闭"),
+                    "公网验证通过且客户端无外连时，仅尝试唤起，不关闭现有进程"
+                    if value else "不再自动唤起 UU 远程后台")
         if self.icon is not None:
             self.icon.update_menu()
         return value
@@ -4228,6 +4198,7 @@ class TrayApp:
                 failed_paths[request.role] = request
         with direct_session() as session:
             system_ok, _ = verify_internet(session, timeout=(2, 2), stop_on_failed_gate=True)
+        self._uu_verified_path = verified_paths.get(primary.role) if system_ok and primary else None
         if on_routes is not None and on_routes(system_ok, verified_paths, failed_paths):
             return True
         if system_ok:
@@ -4552,7 +4523,14 @@ class TrayApp:
             self._uu_discovery_at = now + (15 if available is None else 60)
         if available is not True:
             return None
-        return native.uu_connected()
+        connected = native.uu_connected()
+        if isinstance(self, TrayApp):
+            self._wake_policy().observe(connected, self)
+        return connected
+
+    def _wake_policy(self):
+        from campus_uu_watch import Wake
+        return self.__dict__.setdefault("_uu_watch", Wake())
 
     def _lifeline_tick(self):
         if self._lifeline_busy.is_set() or self._repair_busy.is_set():
@@ -4623,6 +4601,7 @@ class TrayApp:
 
         def network_ok():
             nonlocal wifi_only_needed
+            self._uu_verified_path = None
             wifi_only_needed = False
             if window.exhausted and fallback():
                 window.clear()
@@ -4753,39 +4732,17 @@ class TrayApp:
             return bool(ok), "Wi-Fi 已重新连接" if ok else "Wi-Fi 常规重连未完成"
 
         def restart_uu_after_network():
-            """Final UU fallback: honor the user switch and shared cooldown."""
-            if not self.get_config().get("remote_restart_enabled", False):
-                self.log.info("[三层恢复] UU 兜底未开启，保留现有进程")
-                return False
-            if self._uu_available is False:
-                return False
-            remote_guard = getattr(self, "remote", None)
-            if remote_guard and remote_guard.status().sensitive:
-                self.log.info("[三层恢复] 远控会话仍活跃，暂缓重启 UU")
-                return False
-            guard = self._get_restart_guard()
-            allowed, reason = guard.allow()
-            if not allowed:
-                self.log.info("[三层恢复] UU 兜底跳过：%s", reason)
+            path = getattr(self, "_uu_verified_path", None)
+            if path is None or self._uu_available is not True:
                 return False
             try:
-                # ``native`` is imported in the worker below so importing the
-                # tray module remains safe on non-Windows hosts.  This
-                # callback runs from that worker, but it is also directly
-                # exercised by recovery tests; keep the dependency local so
-                # the closure never relies on a function-local name from
-                # ``run``.
-                import campus_resilience_windows as native
-                if (native.uu_connected() is not False or self._cancelled()
-                        or not self.get_config().get("remote_restart_enabled", False)):
-                    self.log.info("[三层恢复] UU 已恢复或无法核实，取消本轮重启")
-                    return False
-                native.restart_uu(self.log.info)
+                def verify():
+                    return (self._active_role_hint() == path.role and
+                            self._build_path_verifier().verify_gate(path).allows_recovery)
+                return self._wake_policy().attempt(self, verify, sustained=True)
             except Exception as exc:
-                self.log.warning("[三层恢复] UU 兜底重启失败：%s", type(exc).__name__)
+                self.log.warning("[UU复核] 数据不可用，保留进程：%s", type(exc).__name__)
                 return False
-            guard.mark()
-            return True
 
         def reboot_ready():
             from campus_resilience_windows import session_locked
@@ -4836,6 +4793,8 @@ class TrayApp:
                     self.get_config().get("lifeline_reboot_enabled", False)))
                 self._lifeline_observed_at = time.monotonic()
                 system_ok = self._lifeline.last_network
+                if system_ok is not True:
+                    self._wake_policy().observe(None, self)
                 self._last_system_probe = ((system_ok, "三层恢复独立公网校验")
                                            if system_ok is not None else None)
                 uu_absent = getattr(self, "_uu_available", None) is False
@@ -5393,7 +5352,7 @@ class TrayApp:
             pystray.MenuItem("远程会话中推迟切回", self.on_toggle_defer_failback,
                              checked=lambda item: bool(
                                  self.config.get("remote_defer_failback", True))),
-            pystray.MenuItem("连上后重启 UU 远程后台", self.on_toggle_remote_restart,
+            pystray.MenuItem("连上后唤起 UU 远程后台", self.on_toggle_remote_restart,
                              checked=lambda item: bool(
                                  self.config.get("remote_restart_enabled", False))),
             pystray.Menu.SEPARATOR,
@@ -5738,7 +5697,7 @@ class TrayApp:
                 self.update_config(cfg)
             else:
                 messagebox.showerror("保存失败", "三层恢复设置未保存", parent=win)
-        ttk.Checkbutton(recover, text="启用三层恢复（UU重启、代理恢复、电脑重启）",
+        ttk.Checkbutton(recover, text="启用三层恢复（UU唤起、代理恢复、电脑重启）",
                         variable=v_lifeline, command=save_lifeline).grid(row=8, column=0, sticky="w", pady=8)
         ttk.Checkbutton(recover, text="允许锁屏时在故障持续15分钟后重启电脑",
                         variable=v_reboot, command=save_lifeline).grid(row=9, column=0, sticky="w")
@@ -5773,9 +5732,9 @@ class TrayApp:
                   font=("Microsoft YaHei", 10, "bold")).grid(
                       row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
         ttk.Checkbutton(
-            uu, text="网络恢复且接口受限验证通过后，自动清退重启 UU 远程（默认关闭）",
+            uu, text="网络恢复且接口受限验证通过后，尝试无清退唤起 UU 远程（默认关闭）",
             variable=v_restart).grid(row=1, column=0, columnspan=2, sticky="w")
-        ttk.Label(uu, text="两次清退最小间隔（秒）").grid(
+        ttk.Label(uu, text="两次唤起最小间隔（秒）").grid(
             row=2, column=0, sticky="e", **pad)
         ttk.Spinbox(uu, from_=60, to=3600, textvariable=v_restart_cd, width=18).grid(
             row=2, column=1, sticky="w", **pad)

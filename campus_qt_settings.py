@@ -117,9 +117,9 @@ SETTINGS_SPEC = (
                 "恢复", "在线守护 · 高风险区", "switch", True),
     # UU Remote
     SettingSpec("remote_restart_enabled",
-                "网络恢复且接口受限验证通过后，自动清退重启 UU 远程（默认关闭）",
+                "网络恢复且接口受限验证通过后，尝试无清退唤起 UU 远程（默认关闭）",
                 "UU Remote", "在线守护 · 日常开关", "switch", False),
-    SettingSpec("remote_restart_cooldown", "两次清退最小间隔（秒）",
+    SettingSpec("remote_restart_cooldown", "两次唤起最小间隔（秒）",
                 "UU Remote", "设置 · 高级/UU", "number", 300, 60, 3600),
     SettingSpec("restart_uu", "重启 UU Remote（手动）",
                 "UU Remote", "设置 · 高级/UU", "action"),
@@ -344,8 +344,8 @@ class GuardPage(QWidget):
         ("autostart", "开机自启", "登录 Windows 后自动开始守护。"),
         ("allow_manual_proxy_recovery", "代理故障时临时关闭系统代理",
          "确认故障后才临时关闭，恢复后还原原值。"),
-        ("remote_restart_enabled", "网络恢复后重启 UU",
-         "只处理当前用户的 UU 程序，不动系统服务。默认关闭。"),
+        ("remote_restart_enabled", "网络恢复后唤起 UU",
+         "仅尝试唤起，不关闭进程或重启服务。默认关闭。"),
     )
 
     def __init__(self, config: Optional[Mapping] = None,
@@ -613,7 +613,7 @@ class SettingsPage(QWidget):
     def _group_uu(self) -> QFrame:
         frame, layout = self._group("UU Remote")
         layout.addWidget(_label(
-            "自动清退重启开关在“在线守护”页。只处理当前用户的 "
+            "自动唤起开关在“在线守护”页。自动操作保留所有进程。手动重启仅处理当前用户的 "
             "GameViewer / GameViewerLauncher 用户态进程；不动 "
             "GameViewerService，也不重启 Windows 服务。"
             "真机首次清退仍会再次当面确认。", "cardNote", wrap=True))

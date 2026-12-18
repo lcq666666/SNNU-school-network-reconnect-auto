@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""V0.4-3 托盘侧接线：**确认真的连上后**清退重启 UU 远程（默认关闭）。
+"""V0.4-3 托盘侧接线：**确认真的连上后**无清退唤起 UU 远程（默认关闭）。
 
 需求原文（2026-10-16 用户）：UU 远程在「断网 → 重连」后卡在「正在重新连接」而连不上
 本机；希望确认网络真连上后把 UU 远程后台清退重启。
@@ -73,6 +73,7 @@ def _attach_fake_restart(app, monkeypatch, **ops_kwargs):
     """装上假 UU 清退能力 + 记录 ``verify_internet`` 是否通过。"""
     app.session = object()
     ops = _fake_ops(**ops_kwargs)
+    monkeypatch.setattr("campus_uu_watch.evidence", lambda: ({100, 200}, 0, 1, 0, 2))
     app._remote_app_ops = ops
     monkeypatch.setattr(tray, "verify_internet", lambda session: (True, "ok"))
     # 默认测试集零真实 sleep：确认轮询的休眠换成空操作（AGENTS §2.4）。
@@ -151,7 +152,7 @@ def test_restart_requires_an_outage_and_a_verified_recovery(monkeypatch):
 
     assert wait_until(lambda: ops.launched), "校验通过后未触发 UU 远程重启"
     assert _wait_restart_done(app)
-    assert ops.killed == [100, 200]
+    assert ops.killed == []
     assert ops.launched == [r'"C:\_study\GameViewer\GameViewer.exe" --auto-run']
 
 
@@ -160,6 +161,7 @@ def test_v04_restart_not_triggered_when_verify_fails(monkeypatch):
     app = _make_app(monkeypatch, remote_restart_enabled=True)
     ops = FakeRemoteAppOps(processes=[{"pid": 100, "process_name": "GameViewer"}],
                            run_entries=[{"name": "GameViewer", "command": "x.exe"}])
+    monkeypatch.setattr("campus_uu_watch.evidence", lambda: ({100, 200}, 0, 1, 0, 2))
     app._remote_app_ops = ops
     app.session = object()
     monkeypatch.setattr(tray, "verify_internet",
@@ -206,7 +208,7 @@ def test_v04_restart_failure_notifies_and_keeps_state(monkeypatch):
     _start_verified_recovery(app)
     assert wait_until(lambda: notices), "重启失败未提示用户"
     assert app.state["mode"] == "online", "UU 重启失败不应改变在线状态"
-    assert ops.killed == [100, 200]
+    assert ops.killed == []
 
 
 def test_v04_restart_exception_is_swallowed(monkeypatch):

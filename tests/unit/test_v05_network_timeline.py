@@ -860,7 +860,7 @@ def test_k07_tray_uu_recovery_outcome_lands_in_the_timeline(monkeypatch):
     def boom(*args, **kwargs):
         raise RuntimeError("清退失败")
 
-    monkeypatch.setattr(cra, "restart_after_verified_recovery", boom)
+    monkeypatch.setattr(app._wake_policy(), "attempt", boom)
     app._uu_recovery_async(_Request(), verified())
     assert wait_until(lambda: any("UU_RESTART_STARTED" in text for text in sink.texts))
     assert wait_until(lambda: any("UU_RESTART_FAILED" in text for text in sink.texts))
