@@ -551,6 +551,10 @@ class StandbyWifiGuard:
         if wifi.state not in failures:
             self.failures = 0
             return
+        return self.confirmed_failure(wifi, now)
+
+    def confirmed_failure(self, wifi, now):
+        """Consume one trusted failed sample, never an unverified routing assumption."""
         self.failures += 1
         if self.failures < 3:
             return

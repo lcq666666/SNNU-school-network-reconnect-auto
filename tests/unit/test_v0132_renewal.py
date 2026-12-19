@@ -32,7 +32,7 @@ def test_slow_confirmed_session_reaches_bound_login(monkeypatch, tmp_path, elaps
         assert TrayApp._renew_lifeline_session(app, window, result) == "restored"
     assert calls == ["login"]
     assert [c["url"].split("/")[-1].split("?")[0] for c in session.calls] == [
-        "userstatus.jsp", "auth_my_state.php", "logoff"]
+        "userstatus.jsp", "auth_my_state.php"]
 
 
 @pytest.mark.parametrize("enabled,backups,total", [

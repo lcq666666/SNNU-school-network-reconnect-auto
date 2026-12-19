@@ -183,7 +183,12 @@ def setup_logging(verbose: bool, *, guard: bool = False) -> logging.Logger:
 
 
 class DeadlineSession(requests.Session):
+    portal_post_guard = None
+
     def send(self, request, **kwargs):
+        if (request.method == "POST" and self.portal_post_guard is not None
+                and not self.portal_post_guard(request)):
+            raise requests.RequestException("无线热备安全复核未通过")
         from urllib3.util import Timeout
         from campus_recovery_deadline import operation_timeout, seconds_left
 

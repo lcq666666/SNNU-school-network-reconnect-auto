@@ -114,8 +114,10 @@ SETTINGS_SPEC = (
                 "恢复", "在线守护 · 高风险区", "switch", False),
     SettingSpec("boot_recovery", "本机设置重启后自动登录与锁屏…",
                 "恢复", "在线守护 · 高风险区", "action"),
+    SettingSpec("standby_reauth_enabled", "有线在线时允许备用无线重认证",
+                "恢复", "在线守护", "switch", False),
     SettingSpec("standby_session_reset_enabled",
-                "无线持续无法上网时，允许断开本机校园无线会话后重新登录",
+                "允许核验异常旧会话后无注销重认证",
                 "恢复", "在线守护 · 高风险区", "switch", True),
     # UU Remote
     SettingSpec("remote_restart_enabled",
@@ -163,7 +165,7 @@ OLD_SAVE_KEYS = frozenset({
     "remote_restart_cooldown", "snapshot_max_age", "snapshot_timeout",
     "snapshot_interval", "update_check_enabled",
     "allow_manual_proxy_recovery", "lifeline_enabled", "auto_wifi_radio_enabled",
-    "lifeline_reboot_enabled", "standby_session_reset_enabled",
+    "lifeline_reboot_enabled", "standby_session_reset_enabled", "standby_reauth_enabled",
 })
 
 NUMBER_KEYS = tuple(s.key for s in SETTINGS_SPEC if s.kind == "number")
@@ -346,6 +348,8 @@ class GuardPage(QWidget):
         ("autostart", "开机自启", "登录 Windows 后自动开始守护。"),
         ("auto_wifi_radio_enabled", "断网时自动打开 Wi-Fi",
          "保持在线时生效。会重新打开手动关闭的 Wi-Fi，使用已保存的校园网配置。"),
+        ("standby_reauth_enabled", "有线在线时允许备用无线重认证",
+         "默认仅监测。开启后可提交登录，可能影响同账号设备。远控繁忙时跳过，始终不注销。"),
         ("allow_manual_proxy_recovery", "代理故障时临时关闭系统代理",
          "确认故障后才临时关闭，恢复后还原原值。"),
         ("remote_restart_enabled", "网络恢复后唤起 UU",
@@ -410,7 +414,7 @@ class GuardPage(QWidget):
         frame_layout.addWidget(_label("高风险恢复", "sectionTitle"))
         frame_layout.addWidget(_label(
             "强制重启默认关闭，自动登录和锁屏需单独设置。"
-            "校园无线旧会话重建沿用旧版默认开启，只在确认故障且核对本机账号与网卡后执行。",
+            "旧会话复核沿用默认开启。有线正常时还需单独开启备用无线重认证。",
             "cardNote", wrap=True))
         self.reboot_row = SwitchRow(
             "允许锁屏时在故障持续15分钟后重启电脑",
@@ -426,9 +430,9 @@ class GuardPage(QWidget):
             "自动登录需本地输入Windows账户密码。启用后先做一次受控重启验收。",
             "cardNote", wrap=True))
         self.session_row = SwitchRow(
-            "无线持续无法上网时，允许断开本机校园无线会话后重新登录",
+            "允许核验异常旧会话后无注销重认证",
             "仅当本账号已认证但公网仍异常，且两轮 Wi-Fi 绑定多目标探测"
-            "均确认失败时，核对本机账号/IP/MAC 后重建；每6小时最多一次。",
+            "都失败时，核对账号、IP 和 MAC。多设备时跳过，每 6 小时最多一次。",
             bool(config_value(
                 self._config, "standby_session_reset_enabled")))
         self.session_row.toggled.connect(

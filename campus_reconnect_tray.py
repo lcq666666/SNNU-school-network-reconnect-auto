@@ -276,6 +276,7 @@ DEFAULT_CONFIG = {
     "automatic_proxy_enabled": True,
     "lifeline_reboot_enabled": False,
     "standby_session_reset_enabled": True,
+    "standby_reauth_enabled": False,
     "backup_wifi_profiles": [],
     "backup_wifi_disabled": [],
     "allow_manual_proxy_recovery": False,
@@ -604,6 +605,7 @@ def load_config() -> dict:
                                    if name in cfg["backup_wifi_profiles"]]
     cfg["allow_manual_proxy_recovery"] = raw.get("allow_manual_proxy_recovery") is True
     cfg["auto_wifi_radio_enabled"] = raw.get("auto_wifi_radio_enabled") is True
+    cfg["standby_reauth_enabled"] = raw.get("standby_reauth_enabled") is True
     if not result.ok:
         logger = logging.getLogger("campus")
         for issue in result.issues:
@@ -3982,66 +3984,12 @@ class TrayApp:
         return result.repair or RepairResult(error_code=result.error, detail=result.detail,
                                             retryable=True)
 
-    def _reset_standby_wifi(self, wifi):
-        from campus_network import WindowsProbeEngine, _interface_dns
-        from campus_session_reset import reset_wireless_session
-        from campus_dual_path import path_request_from_snapshot
-        from tools import netdiag
-
-        def allowed():
-            cfg = self.get_config()
-            return (not self._cancelled() and cfg.get("lifeline_enabled", False)
-                    and cfg.get("standby_session_reset_enabled", False))
-
-        if not allowed():
-            return None
-        observation = self.snapshot_source().observe(time.monotonic())
-        if not observation.trusted:
-            return None
-        snapshot = observation.snapshot
-        current = getattr(snapshot, "wifi", None)
-        if (current is None or current.if_index != wifi.if_index
-                or current.source_ip != wifi.source_ip):
-            return None
-        report = netdiag.collect_health(netdiag.PowerShellRunner(timeout=10))
-        adapter = next((item for item in report.adapters
-                        if item.if_index == wifi.if_index and item.name == wifi.interface), None)
-        if (adapter is None or adapter.media != "wifi" or adapter.virtual is True
-                or engine._wifi_source_ip(report, wifi.if_index) != wifi.source_ip):
-            return None
-        def primary_ready():
-            fresh = self.snapshot_source().observe(time.monotonic())
-            if not allowed() or not fresh.trusted:
-                return False
-            snap = fresh.snapshot
-            eth = getattr(snap, "ethernet", None)
-            wire = getattr(snap, "wifi", None)
-            egress = getattr(getattr(snap, "system", None), "egress", None)
-            request = path_request_from_snapshot(snap, "ethernet")
-            if (eth is None or eth.state is not HealthState.HEALTHY or request is None
-                    or getattr(egress, "if_index", None) != eth.if_index
-                    or wire is None or wire.if_index != wifi.if_index
-                    or wire.source_ip != wifi.source_ip
-                    or engine.wifi_state(wifi.interface)[0] != (self.get_config().get("ssid") or "SNNU")):
-                return False
-            return self._build_path_verifier().verify(request).allows_recovery
-
-        creds = get_credentials()
-        if not creds:
-            return None
-        account = creds[0]
-        del creds
-        with direct_session() as session:
-            transport = WindowsProbeEngine(timeout=3).for_interface(
-                wifi.if_index, wifi.source_ip, _interface_dns(report, wifi.if_index))
-            transport.bind_session(session)
-            if engine.verify_internet(session, stop_on_failed_gate=True)[0]:
-                return None
-            return reset_wireless_session(
-                session=session, wifi=wifi, mac=adapter.mac, account=account,
-                journal=data_directory() / "wireless-session-reset.json",
-                primary_ready=primary_ready, relogin=lambda: self._repair_standby_wifi(wifi),
-                enabled=allowed(), cancelled=lambda: not allowed(), log=self.log.info)
+    def _maintain_hot_standby(self):
+        from campus_hot_standby import HotStandby
+        guard = getattr(self, "_hot_standby", None)
+        if guard is None:
+            guard = self._hot_standby = HotStandby(self)
+        guard.tick(*getattr(self, "_standby_paths", (None, None, None)))
 
     def _renew_lifeline_session(self, window, result):
         from campus_session_reset import is_confirmed_degraded_auth
@@ -4192,12 +4140,16 @@ class TrayApp:
                 remaining = seconds_left()
                 if remaining is not None:
                     self.log.info(f"[无线会话恢复] 已完成第二轮绑定验证，剩余 {remaining:.1f} 秒")
-                return has_confirmed_internet_failure(second)
+                from campus_hot_standby import safe_remote
+                if not has_confirmed_internet_failure(second) or not safe_remote(self, wifi.source_ip):
+                    self.log.info("[无线会话恢复] 失败证据不足或远控敏感，保留原会话")
+                    return False
+                return True
 
             def relogin():
                 nonlocal stage
                 stage = "绑定无线重新登录"
-                outcome = self._repair_active_wifi(wifi, force_login=True)
+                outcome = self._repair_standby_wifi(wifi, standby=False, reconnect_wifi=False, force_login=True)
                 repair = getattr(outcome, "repair", None)
                 self.log.info(f"[无线会话恢复] 重新登录返回，认证确认={getattr(repair, 'auth_ok', None)}，"
                               f"公网确认={getattr(repair, 'network_ok', None)}")
@@ -4216,7 +4168,7 @@ class TrayApp:
                     session=session, wifi=wifi, mac=adapter.mac, account=account,
                     journal=data_directory() / "wireless-session-reset.json",
                     primary_ready=failure_still_confirmed,
-                    relogin=relogin,
+                    relogin=relogin, operator=self.get_config().get("yys"),
                     enabled=allowed(), cancelled=lambda: not allowed(),
                     log=self.log.info)
         except Exception as exc:
@@ -4263,6 +4215,9 @@ class TrayApp:
         with direct_session() as session:
             system_ok, _ = verify_internet(session, timeout=(2, 2), stop_on_failed_gate=True)
         self._uu_verified_path = verified_paths.get(primary.role) if system_ok and primary else None
+        if system_ok and "ethernet" in verified_paths:
+            self._standby_paths = (verified_paths["ethernet"], verified_paths.get("wifi"),
+                                   failed_paths.get("wifi"))
         if on_routes is not None and on_routes(system_ok, verified_paths, failed_paths):
             return True
         if system_ok:
@@ -4727,6 +4682,7 @@ class TrayApp:
         def network_ok():
             nonlocal wifi_only_needed
             self._uu_verified_path = None
+            self._standby_paths = (None, None, None)
             wifi_only_needed = False
 
             # Lifeline health must use the same interface-scoped verifier as
@@ -4790,22 +4746,7 @@ class TrayApp:
                 result = self._repair_lifeline_wifi(wifi_only=True)
             else:
                 result = self._repair_lifeline_wifi()
-            initial = result
             result = TrayApp._renew_lifeline_session(self, window, result)
-            binding = getattr(self, "_last_auth_binding", None)
-            # Only a completed renewal attempt can authorize the extra radio
-            # action. An identity refusal leaves the previous session alone.
-            if (result is not initial and not result.ok and not result.needs_user
-                    and binding and not window.radio_retried):
-                cfg = self.get_config()
-                target = (cfg.get("ssid") or "SNNU").strip()
-                try:
-                    operation_timeout(1, reserve=12)
-                    if not self._cancelled():
-                        window.radio_retried = True
-                        engine.reconnect_associated_wifi(target, binding[2], cfg.get("profile"), self.log)
-                except CampusDeadlineExpired:
-                    pass
             self._last_result = result
             error_code = str(getattr(result, "error_code", "") or "").upper()
             detail_upper = str(getattr(result, "detail", "") or "").upper()
@@ -4903,6 +4844,7 @@ class TrayApp:
                         reboot=active(native.schedule_reboot), cancel_reboot=native.cancel_reboot,
                         network_repair=active(campus(network_repair)),
                         wifi_only_repair=active(wifi_only_repair),
+                        standby_repair=active(lambda: TrayApp._maintain_hot_standby(self)),
                         recheck_degraded=active(lambda: None if window.exhausted else campus(recheck_degraded)()))
                     self._lifeline = RecoveryController(
                         data_directory() / "recovery.json", ops,
@@ -4924,6 +4866,10 @@ class TrayApp:
                 self._lifeline.tick(allow_reboot=bool(
                     self.get_config().get("lifeline_reboot_enabled", False)))
                 self._lifeline_observed_at = time.monotonic()
+                if (self._lifeline.last_network is not True or self._lifeline.last_uu is False):
+                    standby = getattr(self, "_hot_standby", None)
+                    if standby:
+                        standby.clear()
                 system_ok = self._lifeline.last_network
                 if system_ok is not True:
                     self._wake_policy().observe(None, self)
@@ -5837,10 +5783,10 @@ class TrayApp:
                    command=self._configure_boot_recovery).grid(row=10, column=0, sticky="w", pady=8)
         ttk.Label(recover, text="自动登录需本地输入Windows账户密码。启用后先做一次受控重启验收。",
                   wraplength=560).grid(row=11, column=0, sticky="w")
-        ttk.Checkbutton(recover, text="无线持续无法上网时，允许断开本机校园无线会话后重新登录",
+        ttk.Checkbutton(recover, text="允许核验异常旧会话后无注销重认证",
                         variable=v_session_reset, command=save_lifeline).grid(
                             row=12, column=0, sticky="w", pady=8)
-        ttk.Label(recover, text="仅当本账号已认证但公网仍异常，且两轮 Wi-Fi 绑定多目标探测均确认失败时，核对本机账号/IP/MAC 后重建；每6小时最多一次。",
+        ttk.Label(recover, text="仅当本账号已认证但公网仍异常，且两轮 Wi-Fi 绑定多目标探测均确认失败时，核对本机账号、IP 和 MAC。多设备时跳过，每 6 小时最多一次。",
                   wraplength=560).grid(row=13, column=0, sticky="w")
         ttk.Label(recover, text="远程保障与切回策略",
                   font=("Microsoft YaHei", 10, "bold")).grid(

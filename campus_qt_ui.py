@@ -147,7 +147,7 @@ class CampusMainWindow(QMainWindow):
         *,
         persist_theme: Callable[[str], bool] = save_theme,
         hour_provider: Callable[[], int] = lambda: datetime.now().hour,
-        version: str = "0.13.4",
+        version: str = "0.13.5",
         backup_entries=None,
         saved_wifi_candidates=None,
         config=None,
@@ -481,6 +481,8 @@ class CampusMainWindow(QMainWindow):
         """Feed one controller snapshot into all four pages (read-only)."""
         if state is not None:
             self.render(state)
+            if config and config.get("_standby_detail"):
+                self._card_widgets["wifi"][1].setText(config["_standby_detail"])
         if backup_entries is not None or candidates is not None:
             self.priority_page.set_snapshot(
                 backup_entries if backup_entries is not None

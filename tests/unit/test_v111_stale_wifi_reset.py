@@ -206,6 +206,7 @@ def test_v11_lifeline_auth_pipeline_also_uses_session_recovery(monkeypatch):
 ])
 def test_active_wifi_reset_requires_two_bound_failure_rounds_and_exact_identity(
         monkeypatch, tmp_path, route_kind, expected):
+    monkeypatch.setattr("campus_hot_standby.safe_remote", lambda *a: True)
     from contextlib import contextmanager
 
     import campus_network as network
@@ -282,7 +283,7 @@ def test_active_wifi_reset_requires_two_bound_failure_rounds_and_exact_identity(
         snapshot_source=lambda: SimpleNamespace(
             observe=lambda now: SimpleNamespace(trusted=True, snapshot=snap)),
         _build_path_verifier=lambda: verifier,
-        _repair_active_wifi=lambda wifi, *, force_login: repairs.append(wifi) or SimpleNamespace(
+        _repair_standby_wifi=lambda wifi, *, force_login, standby, reconnect_wifi: repairs.append(wifi) or SimpleNamespace(
             ok=True,
             repair=RepairResult(auth_ok=True, network_ok=True,
                                 status=PortalStatus.ONLINE, detail="强制重新登录成功")),
@@ -312,7 +313,7 @@ def test_active_wifi_reset_requires_two_bound_failure_rounds_and_exact_identity(
     assert len(verifier.calls) == 2
     assert all(request.role == "wifi" for request in verifier.calls)
     assert repairs == [snap.wifi]
-    assert sum(call["url"].endswith("/logoff") for call in session.calls) == 1
+    assert sum(call["url"].endswith("/logoff") for call in session.calls) == 0
     assert not any("logoffall" in call["url"] for call in session.calls)
 
 

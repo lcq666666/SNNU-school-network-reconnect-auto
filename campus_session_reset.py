@@ -9,8 +9,6 @@ import time
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
-import requests
-
 from campus_install import atomic_json
 
 _LOCK = threading.Lock()
@@ -41,11 +39,14 @@ class _Page(HTMLParser):
         super().__init__()
         self.text = []
         self.frames = []
+        self.owners = []
         self.rows = []
         self.row = None
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
+        if tag == "input" and (values.get("name") or values.get("id")) == "vloginid":
+            self.owners.append(values.get("value") or "")
         if tag == "iframe":
             self.frames.append(values.get("src", ""))
         if tag == "tr":
@@ -76,7 +77,7 @@ def _read(session, url):
         response.close()
 
 
-def _identity_matches(session, base, wifi, mac, account, log=lambda message: None):
+def _identity_matches(session, base, wifi, mac, account, log=lambda message: None, operator=None):
     from campus_reconnect import normalize_account, parse_status_page
 
     body = _read(session, base + "/snnuportal/userstatus.jsp")
@@ -89,6 +90,12 @@ def _identity_matches(session, base, wifi, mac, account, log=lambda message: Non
         return False
     page = _Page()
     page.feed(body)
+    if operator:
+        suffixes = re.findall(r"(?<!\w)" + re.escape(normalize_account(account)) +
+                              r"@([a-zA-Z0-9_-]+)", " ".join(page.text))
+        if not suffixes or any(x.casefold() != operator.casefold() for x in suffixes):
+            log("无线身份复核：运营商不一致")
+            return False
     current = re.search(r"当前\s*IP\s*[:：]\s*([0-9.]+)", " ".join(page.text), re.I)
     if current is None or current.group(1) != wifi.source_ip:
         log("无线身份复核：当前 IP 缺失或不一致")
@@ -97,7 +104,7 @@ def _identity_matches(session, base, wifi, mac, account, log=lambda message: Non
     if len(expected_mac) != 12 or expected_mac in {"000000000000", "ffffffffffff"}:
         log("无线身份复核：本机硬件地址无效")
         return False
-    pages = rows = matching_ips = matches = 0
+    pages = rows = devices = matching_ips = matches = 0
     for src in page.frames:
         url = urljoin(base + "/snnuportal/userstatus.jsp", src)
         parsed = urlsplit(url)
@@ -112,6 +119,14 @@ def _identity_matches(session, base, wifi, mac, account, log=lambda message: Non
         pages += 1
         details = _Page()
         details.feed(backend)
+        details._finish_row()
+        expected = normalize_account(account)
+        if operator:
+            expected += "@" + operator
+        if details.owners and (len(details.owners) != 1 or
+                               (details.owners[0] if operator else normalize_account(details.owners[0])) != expected):
+            log("无线身份复核：设备页账号不一致")
+            return False
         for row in details.rows:
             rows += 1
             ips = re.findall(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])", row)
@@ -119,12 +134,17 @@ def _identity_matches(session, base, wifi, mac, account, log=lambda message: Non
                 r"(?<![0-9a-f:.-])(?:(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}|"
                 r"(?:[0-9a-f]{4}[.]){2}[0-9a-f]{4}|[0-9a-f]{12})(?![0-9a-f:.-])",
                 row, re.I)
+            if ips or macs:
+                devices += 1
             if wifi.source_ip in ips:
                 matching_ips += 1
                 if ips == [wifi.source_ip] and len(macs) == 1 and (
                         re.sub(r"[:.-]", "", macs[0].lower()) == expected_mac):
                     matches += 1
-    if matches == matching_ips == 1:
+    if devices > 1 or pages > 1:
+        log("无线身份复核：多条设备记录，无法确认影响范围，不提交重认证")
+        return False
+    if matches == matching_ips == devices == pages == 1:
         return True
     if not pages:
         log("无线身份复核：未取得受信任的设备详情页")
@@ -141,11 +161,11 @@ def _identity_matches(session, base, wifi, mac, account, log=lambda message: Non
 
 def reset_wireless_session(*, session, wifi, mac, account, journal, primary_ready,
                            relogin, enabled=False, cancelled=lambda: False,
-                           clock=time.time, log=lambda message: None):
+                           clock=time.time, log=lambda message: None, expected_port=None, operator=None):
     """Return the relogin result, or None when renewal cannot be safely attempted.
 
     The caller owns the single recovery worker. A second thread is refused here.
-    Reservation is persisted before logoff, including when its reply is lost.
+    Reserve before a non-disruptive login attempt. Never send a logout request.
     """
     if not enabled or cancelled() or not _LOCK.acquire(blocking=False):
         return None
@@ -172,10 +192,10 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
             return None
         from campus_reconnect import resolve_port, portal_base
         port, _ = resolve_port(session, None)
-        if port is None:
+        if port not in (8601, 8602) or (expected_port is not None and port != expected_port):
             return None
         base = portal_base(port)
-        if not _identity_matches(session, base, wifi, mac, account, log):
+        if not _identity_matches(session, base, wifi, mac, account, log, operator):
             log("无线 IP、MAC 或账号未能与校园记录核对，保留现有会话")
             return None
         if cancelled():
@@ -186,21 +206,12 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
         if cancelled():
             return None
         from campus_recovery_deadline import operation_timeout
-        logoff_budget = operation_timeout(11, reserve=15)
+        operation_timeout(1, reserve=15)
         record = {"last_attempt": now, "stage": "reserved", "if_index": wifi.if_index}
         atomic_json(journal, record)
-        log("无线旧会话公网未恢复，已核对本机身份，开始重建无线会话")
-        try:
-            # Keep the login reserve even if the logoff endpoint stalls.
-            from urllib3.util import Timeout
-            response = session.get(base + "/snnuportal/logoff",
-                                   timeout=Timeout(total=logoff_budget, connect=3, read=8),
-                                   allow_redirects=False)
-            response.close()
-        except requests.RequestException:
-            log("无线断开响应未确认，仍尝试恢复登录")
-        # Logoff may have succeeded even if the response was lost. Always try to
-        # restore login; the existing pipeline checks cancellation before POST.
+        log("无线公网未恢复，身份复核通过，尝试无注销重认证")
+        if cancelled():
+            return None
         result = relogin()
         if getattr(result, "ok", False):
             atomic_json(journal, dict(record, stage="finished", restored=True))

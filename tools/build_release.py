@@ -129,6 +129,13 @@ def write_manifest() -> Path:
     return DIST_DIR / "build_info.json"
 
 
+def stage_install_manifest(manifest: Path) -> None:
+    install_manifest = ONEDIR_EXE.parent / "build_info.json"
+    install_manifest.write_bytes(manifest.read_bytes())
+    if install_manifest.read_bytes() != manifest.read_bytes():
+        raise RuntimeError("安装包版本信息与发布元数据不一致")
+
+
 def build_installer() -> int:
     """Build the standard installer when Inno Setup is available.
 
@@ -187,7 +194,8 @@ def main(argv=None) -> int:
     code = check_packaged_startup(ONEDIR_EXE)
     if code != 0:
         return code
-    write_manifest()
+    manifest = write_manifest()
+    stage_install_manifest(manifest)
     code = build_installer()
     if code != 0:
         return code

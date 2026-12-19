@@ -96,7 +96,7 @@ class QtDeps:
     proxy_repair_bypass: Callable[[], str]
     proxy_restore: Callable[[], str]
     proxy_export: Callable[[str], str]
-    version: str = "0.13.4"
+    version: str = "0.13.5"
 
 
 class QtController:
@@ -197,6 +197,7 @@ class QtController:
             cfg["autostart"] = bool(getattr(self.app, "_autostart_enabled", False))
         # Qt choice values are lowercase; keep config canonical for display
         # via SettingsPage.refresh upper-case matching.
+        cfg["_standby_detail"] = getattr(self.app, "_standby_detail", None)
         return cfg
 
     def _events(self) -> tuple:

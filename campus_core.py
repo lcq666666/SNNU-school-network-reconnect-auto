@@ -54,7 +54,7 @@ __all__ = [
 # 版本与取值范围
 # --------------------------------------------------------------------------- #
 #: 应用版本（唯一来源；``pyproject.toml`` 与打包版本资源均应与之一致，F22）。
-__version__ = "0.13.4"
+__version__ = "0.13.5"
 
 SCHEMA_VERSION = 1
 
@@ -733,6 +733,7 @@ def validate_config(raw: Any) -> ConfigLoadResult:
         "update_check_enabled", "update_notified_tag", "update_dismissed_tag",
         "lifeline_enabled", "lifeline_reboot_enabled", "lock_after_autologon",
         "automatic_proxy_enabled", "standby_session_reset_enabled", "autologon_prompted",
+        "standby_reauth_enabled",
         "backup_wifi_profiles", "backup_wifi_disabled", "allow_manual_proxy_recovery",
         "auto_wifi_radio_enabled",
     }
