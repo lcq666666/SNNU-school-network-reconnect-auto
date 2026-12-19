@@ -1754,7 +1754,8 @@ def _build_route_guard(observer: Any, runner: Any, eth: Any, wifi: Any,
         switch_min_interval=float(max(0, getattr(args, "switch_min_interval", 300))))
     return RouteGuard(
         ops=build_windows_route_ops(
-            observer, runner, allowed_if_indices=[value for value in (
+            observer, runner, writer=getattr(args, "metric_writer", None),
+            allowed_if_indices=[value for value in (
                 getattr(eth, "if_index", None), getattr(wifi, "if_index", None))
                 if value is not None]),
         ethernet_if=eth.if_index if eth is not None else None,

@@ -499,6 +499,7 @@ class RouteOps:
     set_metric: Callable[[int, str, int], bool]
     restore_automatic: Callable[[int, str], bool]
     egress_check: Callable[[str], EgressCheck]
+    reversible: Optional[Callable] = None
 
 
 # --------------------------------------------------------------------------- #
@@ -685,6 +686,10 @@ class RouteGuard:
         record.before = before
         changes = self._plan_changes(target, before)
         record.changes = changes
+        reversible = getattr(self.ops, "reversible", None)
+        if changes and reversible and not reversible(changes):
+            return self._refuse(record, RouteGuardError.SNAPSHOT_FAILED,
+                                "缺少可还原的网络优先级快照，未切换")
         if not changes:
             # 目标状态已满足：不产生任何写入，但仍须**验证出口**才可判成功。
             verification = self.verify(target_if)
@@ -722,7 +727,8 @@ class RouteGuard:
             ok = self._write(change)
             if not ok:
                 self._write_blocked = True
-                rollback_ok = self._restore(applied)
+                # A task can time out after the OS has already written the value.
+                rollback_ok = self._restore(applied + [change] if reversible else applied)
                 record.rolled_back = rollback_ok
                 record.status = (RouteStatus.ROLLED_BACK if rollback_ok
                                  else RouteStatus.RECOVERY_REQUIRED)
@@ -1156,6 +1162,7 @@ def build_windows_route_ops(observer: Any, runner: Any,
         set_metric=writer.set_metric,
         restore_automatic=writer.restore_automatic,
         egress_check=_egress_check,
+        reversible=getattr(writer, "reversible", None),
     )
 
 

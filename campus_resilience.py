@@ -75,6 +75,7 @@ class LifelineRoutePolicy:
     """Pick a verified physical route using the current Windows egress."""
 
     def __init__(self):
+        self._sampled_at = None
         self._wired_key = None
         self._wired_since = 0.0
         self._wired_samples = 0
@@ -83,6 +84,10 @@ class LifelineRoutePolicy:
         self._failed_samples = 0
 
     def choose(self, now, egress, system_online, verified, failed):
+        if self._sampled_at is not None and not 0 <= now - self._sampled_at <= 65:
+            self._wired_key = None
+            self._failed_samples = 0
+        self._sampled_at = now
         wired = verified.get("ethernet")
         key = (wired.interface_index, wired.source_ip) if wired else None
         if key is None or key != self._wired_key:
@@ -90,8 +95,8 @@ class LifelineRoutePolicy:
             self._wired_key = key
         if wired:
             self._wired_samples += 1
-        current_failed = any(path.interface_index == egress for path in failed.values())
-        failed_egress = egress if current_failed and not system_online else None
+        current = next((p for p in failed.values() if p.interface_index == egress), None)
+        failed_egress = ((egress, current.source_ip) if current and system_online is False else None)
         if failed_egress is None or failed_egress != self._failed_egress:
             self._failed_samples = 0
             self._failed_egress = failed_egress

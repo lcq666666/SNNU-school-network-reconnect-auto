@@ -108,7 +108,7 @@ _COMMANDS: Dict[str, str] = {
         "NetConnectionID,GUID,PNPDeviceID,PhysicalAdapter,AdapterType,MACAddress"
         " | ConvertTo-Json -Depth 2 -Compress"),
     "ip_interfaces": (
-        "Get-NetIPInterface -IncludeAllCompartments | Select-Object ifIndex,"
+        "Get-NetIPInterface | Select-Object ifIndex,"
         "InterfaceAlias,AddressFamily,InterfaceMetric,AutomaticMetric,Dhcp,"
         "ConnectionState | ConvertTo-Json -Depth 2 -Compress"),
     "ip_addresses": (

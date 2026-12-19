@@ -398,6 +398,15 @@ class GuardPage(QWidget):
         self.set_events(events)
 
         frame, frame_layout = _card()
+        frame_layout.addWidget(_label("网络切换权限", "sectionTitle"))
+        frame_layout.addWidget(_label(
+            "需要 Windows 管理员确认一次。仅授权两张物理网卡的优先级及还原操作，"
+            "授权时不会切换网络。更换网卡后请重新授权。", "cardNote", wrap=True))
+        grant = _button("授权自动切换网络出口")
+        grant.clicked.connect(lambda: self.command_requested.emit("metric_permissions", None))
+        frame_layout.addWidget(grant)
+        layout.addWidget(frame)
+        frame, frame_layout = _card()
         frame_layout.addWidget(_label("高风险恢复", "sectionTitle"))
         frame_layout.addWidget(_label(
             "强制重启默认关闭，自动登录和锁屏需单独设置。"

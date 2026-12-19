@@ -2411,6 +2411,12 @@ class TrayApp:
                                threshold=int(self._threshold()),
                                auth_cooldown=int(self._failover_auth_cooldown()),
                                switch_min_interval=300, yes=False)
+        from campus_metric_tasks import TaskWriter
+        if roles.get("ethernet") and roles.get("wifi"):
+            args.metric_writer = TaskWriter(roles)
+            from campus_physical_route import PhysicalObserver
+            observer = PhysicalObserver(observer, runner)
+            observer.physical = {adapter.if_index for adapter in roles.values()}
         return engine._build_route_guard(observer, runner, roles.get("ethernet"),
                                          roles.get("wifi"), args, self.log,
                                          timers=self._timers)
@@ -3668,6 +3674,18 @@ class TrayApp:
             return False
         return info.tag != (self.config.get("update_dismissed_tag") or "")
 
+    def _configure_metric_permissions(self):
+        def install():
+            from campus_metric_tasks import local_roles, register
+            try:
+                ok = register(local_roles())
+            except (ValueError, OSError, RuntimeError):
+                ok = False
+            self._metric_blocked = not ok
+            self.notify("网络优先级授权", "授权已验证，未切换网络" if ok else
+                        "授权未完成，请确认两张物理网卡和 Windows 管理员权限")
+        threading.Thread(target=install, daemon=True, name="metric-permissions").start()
+
     def _configure_boot_recovery(self):
         import ctypes
         import subprocess
@@ -4288,16 +4306,26 @@ class TrayApp:
         if policy is None:
             policy = self._lifeline_route_policy = LifelineRoutePolicy()
         runner = netdiag.PowerShellRunner(timeout=10)
-        observer = NetworkObserver(runner)
-        # Read Windows selection directly. A virtual adapter is not proof of
-        # the underlying physical route and must never authorize a metric write.
+        from campus_physical_route import PhysicalObserver
+        observer = PhysicalObserver(NetworkObserver(runner), runner)
+        observer.physical = {item.interface_index for item in (*verified.values(), *failed.values())}
+        # A virtual result must never be passed to the metric writer.
         egress = None
-        if verified and (failed or system_online and "ethernet" in verified):
+        if failed or (system_online and "ethernet" in verified):
             route = observer.route_lookup("8.8.8.8")
             egress = getattr(route, "if_index", None)
         now = time.monotonic()
         path = policy.choose(now, egress, system_online, verified, failed)
-        if path is None:
+        from campus_route_safety import safe_return
+        voluntary = system_online is True
+        quiet = safe_return(self) if voluntary and "ethernet" in verified and (
+            verified["ethernet"].interface_index != egress) else False
+        if path is None or getattr(self, "_metric_blocked", False):
+            return False
+        if voluntary and not quiet:
+            self.log.info("[出口切换] 有线已稳定，等待远控空闲复核")
+            return False
+        if path.role == "wifi" and not voluntary and "ethernet" not in failed:
             return False
         try:
             if RouteJournal(engine.LOG_DIR / "route_journal.json").pending():
@@ -4308,12 +4336,27 @@ class TrayApp:
             policy.note_attempt(now)
             return False
         roles = resolve_roles(report, engine._load_adapters_config())
-        if egress not in {item.if_index for item in roles.values() if item}:
+        if not all(roles.values()) or egress not in {item.if_index for item in roles.values() if item}:
             return False
+        observer.physical = {item.if_index for item in roles.values()}
+        if observer.tunneled:
+            self.log.info("[出口切换] Meta 隧道保持不变，复核底层物理出口 %s", egress)
         adapter = roles.get(path.role)
         if (adapter is None or adapter.if_index != path.interface_index
                 or engine._wifi_source_ip(report, adapter.if_index) != path.source_ip
                 or set(_interface_dns(report, adapter.if_index)) != set(path.dns_servers)):
+            return False
+
+        from campus_metric_tasks import TaskWriter
+        try:
+            writer = TaskWriter(roles)
+        except ValueError:
+            self.log.warning("[出口切换] 物理网卡标识不明确，未写入")
+            return False
+        if not writer.ready():
+            self._metric_blocked = True
+            self.log.warning("[出口切换] 未验证切换权限，停止尝试，请到在线守护重新授权")
+            self.notify("需授权网络优先级", "请打开在线守护，授权自动切换网络出口")
             return False
 
         def recheck():
@@ -4330,6 +4373,15 @@ class TrayApp:
                         return False, "当前无线网络未获自动接管授权"
             if not self._build_path_verifier().verify(path).allows_recovery:
                 return False, "目标网卡公网复核未通过"
+            if not voluntary:
+                from campus_session_reset import has_confirmed_internet_failure
+                broken = next((p for p in failed.values() if p.interface_index == egress), None)
+                if not broken or not has_confirmed_internet_failure(self._build_path_verifier().verify(broken)):
+                    return False, "原出口故障未能再次确认"
+                if check_public()[0] is not False:
+                    return False, "系统公网已经恢复或状态未知"
+            elif not safe_return(self):
+                return False, "远控活跃或状态不明，保留当前连接"
             current = observer.route_lookup("8.8.8.8")
             return (getattr(current, "if_index", None) == egress and authorized(),
                     "系统出口或切换授权已变化")
@@ -4338,12 +4390,26 @@ class TrayApp:
             with direct_session() as session:
                 return verify_internet(session, timeout=(2, 2), stop_on_failed_gate=True)
 
+        def verify_after_switch():
+            if not self._build_path_verifier().verify(path).allows_recovery:
+                return False, "切换后目标接口公网验证失败"
+            return check_public()
+
+        writer.can_commit = lambda: authorized() and (not voluntary or safe_return(self))
         guard = engine._build_route_guard(
             observer, runner, roles.get("ethernet"), roles.get("wifi"),
-            SimpleNamespace(yes=authorized()), self.log)
+            SimpleNamespace(yes=authorized(), metric_writer=writer), self.log)
         policy.note_attempt(now)
         result = guard.apply(path.role, "在线守护验证物理线路后切换",
-                             precheck=recheck, postcheck=check_public)
+                             precheck=recheck, postcheck=verify_after_switch)
+        if result.ok:
+            self.log.info("[出口切换] 已验证出口及公网：%s", path.role)
+            self.snapshot_source().invalidate("在线守护网络出口已切换")
+        else:
+            self.log.warning("[出口切换] 未接管：%s", result.detail)
+            if result.error in ("E_ROUTE_PERMISSION_DENIED", "E_ROUTE_ROLLBACK_FAILED"):
+                self._metric_blocked = True
+                self.notify("网络切换未完成", "请检查网络优先级权限和回滚状态")
         return result.ok
 
     def _test_saved_wifi(self, name):
@@ -4435,6 +4501,13 @@ class TrayApp:
             return False
         if wifi is None or wifi.virtual is not False:
             return False
+        if cfg.get("auto_wifi_radio_enabled") and not wifi_state(wifi.name)[0]:
+            from campus_wifi_radio import ensure_radio
+            try:
+                ensure_radio(self, wifi)
+            except RepairDeferred as exc:
+                self.log.info("[备用网络] %s", exc)
+                return False
         iface = wifi.name
         original = next((item for item in engine.wifi_interfaces() if item.name == iface), None)
         profiles = saved_wifi(engine._run_console, iface)
@@ -4448,6 +4521,12 @@ class TrayApp:
                 return False
             try:
                 with campus_deadline(time.monotonic() + 20):
+                    if wifi_state(iface)[0] != item.ssid:
+                        with direct_session() as session:
+                            if verify_internet(session, timeout=(1, 1), stop_on_failed_gate=True)[0]:
+                                return True
+                    if not enabled() or item.profile not in enabled_profiles(self.get_config()):
+                        return False
                     if wifi_state(iface)[0] != item.ssid and not wifi_reconnect(
                             item.ssid, self.log, profile=item.profile, interface=iface, timeout=12,
                             wait=lambda: (wifi_state(iface)[0] == item.ssid
@@ -4461,7 +4540,10 @@ class TrayApp:
                     if (wifi_state(iface)[0] != item.ssid
                             or not self._build_path_verifier().verify(request).allows_recovery):
                         continue
-                    route = observer.route_lookup("8.8.8.8")
+                    from campus_physical_route import PhysicalObserver
+                    routes = PhysicalObserver(observer, runner)
+                    routes.physical = {wifi.if_index}
+                    route = routes.route_lookup("8.8.8.8")
                     with direct_session() as session:
                         online, _ = verify_internet(session, timeout=(2, 2), stop_on_failed_gate=True)
                     if online and getattr(route, "if_index", None) == wifi.if_index:
@@ -4486,7 +4568,7 @@ class TrayApp:
     def _maybe_return_to_campus_wifi(self):
         """Prefer SNNU again only when testing it will not cut an active session."""
         from campus_recovery_deadline import campus_deadline
-        from campus_remote import ACTIVITY_IDLE
+        from campus_route_safety import safe_return
         from campus_saved_wifi import visible_wifi
 
         cfg = self.get_config()
@@ -4496,9 +4578,7 @@ class TrayApp:
                 or cfg.get("failover_mode") != "AUTO" or self._cancelled()
                 or guard is None or not cfg.get("remote_guard")):
             return
-        remote = guard.status()
-        if (remote.activity != ACTIVITY_IDLE or remote.sensitive or remote.at is None
-                or now - remote.at > max(15, 2 * cfg.get("remote_probe_interval", 30))):
+        if not safe_return(self):
             self._campus_visible_since = None
             return
         if now < getattr(self, "_campus_scan_at", 0):
@@ -4528,8 +4608,7 @@ class TrayApp:
             return
         if now - since < 120 or self.get_config() != cfg or self._cancelled():
             return
-        status = guard.status()
-        if status.activity != ACTIVITY_IDLE or status.sensitive:
+        if not safe_return(self):
             return
         self._campus_failback_at = now + 300
         self._campus_visible_since = None
@@ -4649,9 +4728,7 @@ class TrayApp:
             nonlocal wifi_only_needed
             self._uu_verified_path = None
             wifi_only_needed = False
-            if window.exhausted and fallback():
-                window.clear()
-                return True
+
             # Lifeline health must use the same interface-scoped verifier as
             # the dual-path recovery flow.  The old unbound probe could fail
             # on one public hostname (or use the wrong default route) and then
@@ -4687,6 +4764,9 @@ class TrayApp:
                     self, online, verified, failed))
             if online is True:
                 window.clear()
+            elif (online is False or wifi_only_needed) and window.exhausted and fallback():
+                window.clear()
+                return True
             return online
 
         def wifi_only_repair():
@@ -4762,6 +4842,12 @@ class TrayApp:
                 # wlan connect`` for a Portal/DNS problem: Windows may tear
                 # down the adapter even though only authentication is stale.
                 return None  # No adapter action, so no stabilization delay.
+            if not current_ssid and cfg.get("auto_wifi_radio_enabled"):
+                from campus_metric_tasks import local_roles
+                from campus_wifi_radio import restore_link
+                wifi = local_roles().get("wifi")
+                if wifi and restore_link(self, wifi):
+                    return True, "校园无线已连接，正在验证公网"
             from campus_saved_wifi import visible_wifi
             iface = cfg.get("interface")
             if not iface:

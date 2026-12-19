@@ -96,7 +96,7 @@ class QtDeps:
     proxy_repair_bypass: Callable[[], str]
     proxy_restore: Callable[[], str]
     proxy_export: Callable[[str], str]
-    version: str = "0.13.3"
+    version: str = "0.13.4"
 
 
 class QtController:
@@ -277,6 +277,8 @@ class QtController:
             self.save_settings(payload)
         elif command == "open_log":
             self.app.on_open_log()
+        elif command == "metric_permissions":
+            self.app._configure_metric_permissions()
         elif command == "boot_recovery":
             self.app._configure_boot_recovery()
 
