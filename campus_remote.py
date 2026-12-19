@@ -39,6 +39,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -323,6 +324,32 @@ class RemoteOps:
     credentials_present: Callable[[], bool] = lambda: True
 
 
+_LOCAL_IPC_ADDRESSES = frozenset(
+    ("127.0.0.1", "::1", "::ffff:127.0.0.1", "0.0.0.0", "::")
+)
+
+
+def _is_local_ipc_address(address: Any) -> bool:
+    """是否为本机回环或未指定地址（进程间 IPC 不算外部远控会话）。"""
+    raw = str(address or "").strip().lower()
+    if not raw:
+        return False
+    if raw.startswith("[") and "]" in raw:
+        host = raw[1:].split("]", 1)[0]
+    elif raw.count(":") == 1 and "." in raw:
+        host = raw.rsplit(":", 1)[0]
+    else:
+        host = raw
+    if host in _LOCAL_IPC_ADDRESSES:
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        return bool(ip.is_loopback or ip.is_unspecified)
+    except ValueError:
+        return False
+
+
 def _clients_of(probe: RemoteProbe, clients: Tuple[RemoteClientSpec, ...]
                 ) -> Tuple[List[str], List[str], List[Dict[str, Any]]]:
     """按客户端规格匹配进程，返回（键、标签、命中的进程行）。"""
@@ -405,7 +432,8 @@ class RemoteSafetyGuard:
         listening = any(str(row.get("state") or "") == LISTEN_STATE
                         for row in probe.ports)
         established_rows = [row for row in probe.ports
-                            if str(row.get("state") or "") == ESTABLISHED_STATE]
+                            if str(row.get("state") or "") == ESTABLISHED_STATE
+                            and not _is_local_ipc_address(row.get("remote_address"))]
         established = len(established_rows)
 
         if probe.error:
@@ -596,8 +624,8 @@ class RemoteSafetyGuard:
         """Check the observable external TCP/UDP leg independently of process state."""
         established = [row for row in probe.ports
                        if str(row.get("state") or "").lower() == "established"
-                       and str(row.get("remote_address") or "") not in
-                       ("", "0.0.0.0", "127.0.0.1", "::1")]
+                       and str(row.get("remote_address") or "").strip()
+                       and not _is_local_ipc_address(row.get("remote_address"))]
         if established or probe.udp_endpoints:
             return RemoteReadinessItem(
                 "remote_external", "UU 外部连接", True,
@@ -733,22 +761,18 @@ class MonitorWatchdog:
                        % (gap, self.resume_gap),
                 resumed=True)
         age = float("inf") if heartbeat_age is None else float(heartbeat_age)
-        if alive and age >= self.heartbeat_timeout:
-            return WatchdogDecision(
-                action="RESTART_MONITOR",
-                reason="监测线程仍存活但心跳已陈旧 %.0fs（>%.0fs）"
-                       % (age, self.heartbeat_timeout))
-        if alive:
+        if alive and age < self.heartbeat_timeout:
             return WatchdogDecision(action="OK", reason="监测线程存活")
-        if age < self.heartbeat_timeout:
+        if not alive and age < self.heartbeat_timeout:
             return WatchdogDecision(
                 action="OK",
                 reason="心跳 %.0fs 仍在容忍窗口 %.0fs 内"
                        % (age, self.heartbeat_timeout))
         restarts = self._prune(now)
         if restarts >= self.max_restarts:
-            self._note("监测线程反复退出（%.0fs 内 %d 次）：转人工处理"
-                       % (self.restart_window, restarts))
+            label = "监测线程心跳持续陈旧" if alive else "监测线程反复退出"
+            self._note("%s（%.0fs 内 %d 次）：转人工处理"
+                       % (label, self.restart_window, restarts))
             return WatchdogDecision(
                 action="MANUAL_REQUIRED",
                 reason="监测线程在 %.0fs 内已重启 %d 次（≥上限 %d）"
@@ -760,10 +784,12 @@ class MonitorWatchdog:
                 recover = bool(pending_transaction())
             except Exception:
                 recover = False
+        reason = (("监测线程仍存活但心跳已陈旧 %.0fs（>%.0fs）：重启监测"
+                   if alive else "监测线程已退出且心跳过期 %.0fs（>%.0fs）：重启监测")
+                  % (age, self.heartbeat_timeout))
         return WatchdogDecision(
             action="RESTART_MONITOR",
-            reason="监测线程已退出且心跳过期 %.0fs（>%.0fs）：重启监测"
-                   % (age, self.heartbeat_timeout),
+            reason=reason,
             recover_route=recover, restarts_in_window=restarts)
 
     def note_restart(self, now: float) -> int:
@@ -931,8 +957,9 @@ def record_tick_events(event_log: RemoteEventLog, result: Any, *,
 # --------------------------------------------------------------------------- #
 # 真实 Windows 适配层（复用 P0 只读管道，零新增写命令）
 # --------------------------------------------------------------------------- #
-def _read_command(runner: Any, name: str, pids: Optional[List[int]] = None) -> str:
-    """执行一条**只读**诊断命令并返回 stdout（失败返回空串）。"""
+def _read_command_result(runner: Any, name: str,
+                         pids: Optional[List[int]] = None) -> Tuple[int, str, str]:
+    """执行一条**只读**诊断命令并返回 ``(rc, stdout, stderr)``。"""
     from tools import netdiag
 
     script = netdiag.COMMANDS.get(name)
@@ -941,10 +968,17 @@ def _read_command(runner: Any, name: str, pids: Optional[List[int]] = None) -> s
     if pids:
         script = script.replace("{pids}", ",".join(str(p) for p in pids))
     try:
-        _rc, out, _err = runner.run(name, script)
-    except Exception:
-        return ""
-    return out or ""
+        rc, out, err = runner.run(name, script)
+    except Exception as exc:
+        return -1, "", "%s: %s" % (type(exc).__name__, exc)
+    code = -1 if rc is None else int(rc)
+    return code, out or "", err or ""
+
+
+def _read_command(runner: Any, name: str, pids: Optional[List[int]] = None) -> str:
+    """执行一条**只读**诊断命令并返回 stdout（失败返回空串）。"""
+    rc, out, _err = _read_command_result(runner, name, pids)
+    return out if rc == 0 else ""
 
 
 def build_windows_remote_ops(runner: Any, *,
@@ -959,28 +993,36 @@ def build_windows_remote_ops(runner: Any, *,
     from tools import netdiag
 
     def _probe(*, with_readiness: bool) -> RemoteProbe:
-        processes = netdiag.parse_remote_processes(_read_command(
-            runner, "remote_processes"))
+        errors: List[str] = []
+
+        def _run(cmd_name: str, cmd_pids: Optional[List[int]] = None,
+                 *, critical: bool = False) -> str:
+            rc, out, err = _read_command_result(runner, cmd_name, cmd_pids)
+            if rc != 0:
+                if critical:
+                    detail = (err or "").strip() or "exit %d" % rc
+                    errors.append("%s 失败（%s）" % (cmd_name, detail))
+                return ""
+            return out
+
+        processes = netdiag.parse_remote_processes(_run("remote_processes", critical=True))
         pids = [row["pid"] for row in processes if row.get("pid")]
         ports: List[Dict[str, Any]] = []
         udp: List[Dict[str, Any]] = []
         if pids:
-            ports = netdiag.parse_tcp_ports(_read_command(runner, "remote_tcp", pids))
-            udp = netdiag.parse_udp_ports(_read_command(runner, "remote_udp", pids))
-        probe = RemoteProbe(clients=processes, ports=ports, udp_endpoints=udp)
+            ports = netdiag.parse_tcp_ports(_run("remote_tcp", pids, critical=True))
+            udp = netdiag.parse_udp_ports(_run("remote_udp", pids, critical=True))
+        probe = RemoteProbe(clients=processes, ports=ports, udp_endpoints=udp,
+                            error="；".join(errors))
         if with_readiness:
-            probe.sleep_states = netdiag.parse_powercfg(
-                _read_command(runner, "sleep_states"))
-            plan = netdiag.parse_powercfg(_read_command(runner, "power_plan"))
-            for key in ("standby_available", "hibernate_available",
-                        "sleep_timeout_ac", "sleep_timeout_dc",
+            probe.sleep_states = netdiag.parse_powercfg(_run("sleep_states"))
+            plan = netdiag.parse_powercfg(_run("power_plan"))
+            for key in ("sleep_timeout_ac", "sleep_timeout_dc",
                         "hibernate_timeout_ac", "hibernate_timeout_dc"):
                 if key in plan:
                     probe.sleep_states[key] = plan[key]
-            probe.auto_logon = netdiag.parse_winlogon(
-                _read_command(runner, "winlogon"))
-            probe.run_entries = netdiag.parse_run_entries(
-                _read_command(runner, "run_entries"))
+            probe.auto_logon = netdiag.parse_winlogon(_run("winlogon"))
+            probe.run_entries = netdiag.parse_run_entries(_run("run_entries"))
         return probe
 
     return RemoteOps(

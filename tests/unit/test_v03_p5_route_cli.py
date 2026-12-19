@@ -180,6 +180,7 @@ def test_u5_33d_apply_blocked_when_another_instance_runs(monkeypatch, capsys):
 def test_u5_34_recover_without_pending(monkeypatch, capsys):
     ops = _ops()
     _wire(monkeypatch, ops)
+    monkeypatch.setattr(engine, "ensure_single_instance", lambda log: True)
     rc = engine.route(FakeSession(), _args(recover=True, json=True),
                       logging.getLogger("test"))
     out = capsys.readouterr().out

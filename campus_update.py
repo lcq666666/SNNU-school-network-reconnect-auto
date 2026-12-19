@@ -12,6 +12,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import tempfile
 
 UPDATE_REPO = "lcq666666/SNNU-school-network-reconnect-auto"
 UPDATE_API_URL = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
@@ -147,6 +148,7 @@ def check_latest(session, repo: str = UPDATE_REPO):
     if info is not None:
         return info, reason
     # Public API rate limiting must not disable updates on a shared campus exit.
+    response = None
     try:
         url = "https://github.com/%s/releases/latest/download/build_info.json" % repo
         response = session.get(url, timeout=UPDATE_TIMEOUT_S)
@@ -160,13 +162,26 @@ def check_latest(session, repo: str = UPDATE_REPO):
         return UpdateInfo(tag, tag, "https://github.com/%s/releases/tag/%s" % (repo, tag)), ""
     except Exception:
         return None, reason
+    finally:
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
 
 
-def _download_verified_asset(session, info, directory, filename, progress=None) -> Path:
-    """Download one release asset and validate its sidecar and PE header."""
+def _download_verified_asset(
+    session,
+    info,
+    directory,
+    filename,
+    progress=None,
+    repo: str = UPDATE_REPO,
+) -> Path:
+    """Download one release asset, validate its sidecar and PE header, and persist its sidecar."""
     if parse_version(info.tag) is None or not re.fullmatch(r"v?\d+(?:\.\d+){0,2}", info.tag):
         raise ValueError("更新版本号无效")
-    base = "https://github.com/%s/releases/download/%s/" % (UPDATE_REPO, info.tag)
+    base = "https://github.com/%s/releases/download/%s/" % (repo, info.tag)
     checksum = session.get(base + filename + ".sha256", timeout=(5, 20))
     try:
         if checksum.status_code != 200:
@@ -183,16 +198,26 @@ def _download_verified_asset(session, info, directory, filename, progress=None) 
         checksum.close()
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    temporary = directory / (filename + ".download")
     target = directory / filename
+    sidecar_target = directory / (filename + ".sha256")
+    temporary: Path | None = None
+    sidecar_tmp: Path | None = None
     response = session.get(base + filename, timeout=(5, 30), stream=True)
     try:
         if response.status_code != 200:
             raise ValueError("更新下载失败 HTTP %s" % response.status_code)
-        total = int(response.headers.get("Content-Length", "0"))
+        raw_length = response.headers.get("Content-Length", "0") if response.headers else "0"
+        try:
+            total = max(0, int(str(raw_length).strip()))
+        except (TypeError, ValueError):
+            total = 0
         digest = hashlib.sha256()
         received = 0
-        with temporary.open("wb") as stream:
+        fd_file = tempfile.NamedTemporaryFile(
+            mode="wb", prefix=filename + ".", suffix=".download",
+            dir=str(directory), delete=False)
+        temporary = Path(fd_file.name)
+        with fd_file as stream:
             for chunk in response.iter_content(chunk_size=256 * 1024):
                 if not chunk:
                     continue
@@ -214,19 +239,46 @@ def _download_verified_asset(session, info, directory, filename, progress=None) 
         with temporary.open("rb") as stream:
             if stream.read(2) != b"MZ":
                 raise ValueError("更新文件不是 Windows 可执行文件")
+        sidecar_file = tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", prefix=filename + ".", suffix=".sha256.tmp",
+            dir=str(directory), delete=False)
+        sidecar_tmp = Path(sidecar_file.name)
+        with sidecar_file as stream:
+            stream.write("%s  %s\nsize=%d\n" % (expected, filename, received))
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(temporary, target)
+        temporary = None
+        os.replace(sidecar_tmp, sidecar_target)
+        sidecar_tmp = None
         return target
     finally:
         response.close()
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        if sidecar_tmp is not None:
+            sidecar_tmp.unlink(missing_ok=True)
 
 
-def download_update(session, info, directory, progress=None) -> Path:
+def download_update(
+    session,
+    info,
+    directory,
+    progress=None,
+    repo: str = UPDATE_REPO,
+) -> Path:
     """Download the tagged portable executable and verify its sidecar."""
-    return _download_verified_asset(session, info, directory, "CampusReconnect.exe", progress)
+    return _download_verified_asset(
+        session, info, directory, "CampusReconnect.exe", progress, repo=repo)
 
 
-def download_installer(session, info, directory, progress=None) -> Path:
+def download_installer(
+    session,
+    info,
+    directory,
+    progress=None,
+    repo: str = UPDATE_REPO,
+) -> Path:
     """Download the standard installer and verify its sidecar."""
-    return _download_verified_asset(session, info, directory,
-                                    "CampusReconnectSetup.exe", progress)
+    return _download_verified_asset(
+        session, info, directory, "CampusReconnectSetup.exe", progress, repo=repo)

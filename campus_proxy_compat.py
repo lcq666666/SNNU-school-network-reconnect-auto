@@ -6,6 +6,7 @@ import copy
 from contextlib import contextmanager
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -24,15 +25,28 @@ BEGIN = "// BEGIN CAMPUS RECONNECT MANAGED DIRECT RULES v1"
 END = "// END CAMPUS RECONNECT MANAGED DIRECT RULES v1"
 
 
+_LOG = logging.getLogger(__name__)
+
+
 def merge_bypass(value):
     if value is None:
         value = ""
     if not isinstance(value, str):
         raise ValueError("系统绕过列表类型无效，未修改")
-    entries = [part.strip() for part in value.split(";") if part.strip()]
-    known = {part.lower() for part in entries}
+    entries = []
+    known = set()
+    for part in value.split(";"):
+        entry = part.strip()
+        if not entry:
+            continue
+        key = entry.lower()
+        if key not in known:
+            known.add(key)
+            entries.append(entry)
     for host in CAMPUS_HOSTS:
-        if host not in known:
+        key = host.lower()
+        if key not in known:
+            known.add(key)
             entries.append(host)
     return ";".join(entries)
 
@@ -48,8 +62,14 @@ def local_proxy_endpoint(values, explicit=None):
             return None
         endpoint = values.get("ProxyServer", {}).get("value", "")
         if isinstance(endpoint, str) and "=" in endpoint:
-            entries = dict(part.split("=", 1) for part in endpoint.split(";") if "=" in part)
-            candidates = {entries[key].strip() for key in ("http", "https") if key in entries}
+            candidates = set()
+            for part in endpoint.split(";"):
+                if "=" in part:
+                    key, val = part.split("=", 1)
+                    if key.strip().lower() in ("http", "https"):
+                        val = val.strip()
+                        if val:
+                            candidates.add(val)
             if len(candidates) != 1:
                 return None
             endpoint = candidates.pop()
@@ -257,6 +277,10 @@ class Compatibility:
             except (OSError, ValueError, TypeError, AttributeError):
                 lines.append("当前生成配置不可确认，不能认定 TUN 已绕过。")
         lines.append("修复只写持久配置；重新启动代理客户端后再检查。此处不切断网络、不重启 UU。")
+        corrupt = self.corrupt_backups()
+        if corrupt:
+            names = "、".join(path.name for path in corrupt)
+            lines.append(f"警告：检测到损坏的代理备份文件已跳过（{names}），请核对或清理 proxy-backups 目录。")
         if self.pending_backup() is not None:
             lines.append("上次代理事务未完成或刷新未确认，请先使用“恢复最近备份”，再进行新修复。")
         return "\n".join(lines)
@@ -291,7 +315,15 @@ class Compatibility:
         if effective_path.is_file():
             enhance_config(read_yaml(effective_path, raw=snapshot(effective_path)))
         # Keep the client's default bypasses when converting to a custom list.
-        existing = verge.get("system_proxy_bypass") or ""
+        raw_bypass = verge.get("system_proxy_bypass")
+        if raw_bypass is None:
+            existing = ""
+        elif isinstance(raw_bypass, str):
+            existing = raw_bypass
+        elif isinstance(raw_bypass, list) and all(isinstance(v, str) for v in raw_bypass):
+            existing = ";".join(v for v in raw_bypass if v.strip())
+        else:
+            raise ValueError("system_proxy_bypass 类型无效，未修改")
         if verge.get("use_default_bypass", True):
             active = self.read_registry().get("ProxyOverride", {}).get("value", "")
             if not isinstance(active, str):
@@ -345,19 +377,87 @@ class Compatibility:
                 raise
             return backup
 
+    def _read_backup_journal(self, backup):
+        try:
+            data = json.loads(Path(backup).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            _LOG.warning("跳过损坏或无法读取的代理备份 %s: %s", Path(backup).name, type(error).__name__)
+            return None
+        if not isinstance(data, dict):
+            _LOG.warning("跳过格式无效的代理备份 %s", Path(backup).name)
+            return None
+        return data
+
+    def corrupt_backups(self):
+        backup_dir = self.directory / "proxy-backups"
+        if not backup_dir.is_dir():
+            return []
+        return [backup for backup in sorted(backup_dir.glob("*.json"))
+                if self._read_backup_journal(backup) is None]
+
     def _restore(self, journal, backup):
-        # Check every target before restoring any, so a user's later edits survive.
-        for item in journal["files"]:
-            raw = Path(item["path"]).read_bytes()
-            if raw != base64.b64decode(item["before"]) and _digest(raw) != item["after_hash"]:
-                raise ValueError("代理文件已有后续变更，停止恢复；原始内容仍在备份中")
-        current = self.read_registry().get("ProxyOverride")
-        if current not in (journal["registry_before"], journal["registry_after"]):
-            raise ValueError("系统绕过已有后续变更，停止恢复；原始内容仍在备份中")
-        for item in journal["files"]:
-            _atomic_bytes(Path(item["path"]), base64.b64decode(item["before"]))
-        self.write_override(journal["registry_before"])
-        refreshed = self.refresh()
+        # Roll back per target so one concurrent edit never strands the others.
+        skipped = []
+        files = journal.get("files", [])
+        if not isinstance(files, list):
+            files = []
+            skipped.append({"target": "files", "reason": "invalid_journal"})
+        for item in files:
+            if not isinstance(item, dict) or not {"path", "before", "after_hash"} <= item.keys():
+                skipped.append({"target": "file", "reason": "invalid_journal"})
+                continue
+            path = Path(item["path"])
+            try:
+                before_raw = base64.b64decode(item["before"])
+                raw = path.read_bytes()
+            except (OSError, ValueError, TypeError):
+                skipped.append({"target": str(path), "reason": "unreadable_or_missing"})
+                continue
+            if raw == before_raw:
+                continue
+            if _digest(raw) != item["after_hash"]:
+                skipped.append({"target": str(path), "reason": "concurrent_change"})
+                continue
+            try:
+                _atomic_bytes(path, before_raw)
+            except OSError:
+                skipped.append({"target": str(path), "reason": "restore_failed"})
+
+        registry_before = journal.get("registry_before")
+        registry_after = journal.get("registry_after")
+        registry_restored = False
+        try:
+            current = self.read_registry().get("ProxyOverride")
+        except OSError:
+            skipped.append({"target": "ProxyOverride", "reason": "registry_read_failed"})
+        else:
+            if current not in (registry_before, registry_after):
+                skipped.append({"target": "ProxyOverride", "reason": "concurrent_change"})
+            elif current != registry_before:
+                try:
+                    self.write_override(registry_before)
+                    registry_restored = True
+                except OSError:
+                    skipped.append({"target": "ProxyOverride", "reason": "restore_failed"})
+
+        if skipped:
+            journal["skipped"] = skipped
+            journal["status"] = "partial-rollback"
+            if registry_restored:
+                try:
+                    refreshed = bool(self.refresh())
+                except OSError:
+                    refreshed = False
+                journal["refresh_pending"] = not refreshed
+            atomic_json(backup, journal)
+            return
+
+        journal.pop("skipped", None)
+        journal.pop("refresh_pending", None)
+        try:
+            refreshed = bool(self.refresh())
+        except OSError:
+            refreshed = False
         journal["status"] = "restored" if refreshed else "restored-refresh-pending"
         atomic_json(backup, journal)
 
@@ -366,24 +466,43 @@ class Compatibility:
             backup = Path(backup).resolve()
             if not backup.is_relative_to((self.directory / "proxy-backups").resolve()):
                 raise ValueError("只能恢复本助手创建的代理备份")
-            journal = json.loads(backup.read_text(encoding="utf-8"))
+            journal = self._read_backup_journal(backup)
+            if journal is None:
+                raise ValueError("代理备份文件已损坏或格式无效，无法恢复")
             if journal.get("root") and self.client_running():
                 raise ValueError("请先退出 Clash Verge 再恢复备份")
             self._restore(journal, backup)
+            if journal["status"] == "partial-rollback":
+                targets = "、".join(entry["target"] for entry in journal.get("skipped", []))
+                raise ValueError(f"部分代理目标已有后续变更，已跳过并保留这些变更；原始内容仍在备份中：{targets}")
             if journal["status"] == "restored-refresh-pending":
                 raise OSError("备份已写回，但系统代理刷新失败，请重新检查或再次恢复")
 
     def latest_backup(self):
-        backups = sorted((self.directory / "proxy-backups").glob("*.json"),
+        backup_dir = self.directory / "proxy-backups"
+        if not backup_dir.is_dir():
+            return None
+        backups = sorted(backup_dir.glob("*.json"),
                          key=lambda p: p.stat().st_mtime, reverse=True)
         for backup in backups:
-            if json.loads(backup.read_text(encoding="utf-8")).get("status") in ("applied", "applying", "restored-refresh-pending"):
+            journal = self._read_backup_journal(backup)
+            if journal is not None and (
+                journal.get("status") in ("applied", "applying", "restored-refresh-pending")
+                or (journal.get("status") == "partial-rollback" and journal.get("refresh_pending"))
+            ):
                 return backup
         return None
 
     def pending_backup(self):
-        for backup in (self.directory / "proxy-backups").glob("*.json"):
-            if json.loads(backup.read_text(encoding="utf-8")).get("status") in ("applying", "restored-refresh-pending"):
+        backup_dir = self.directory / "proxy-backups"
+        if not backup_dir.is_dir():
+            return None
+        for backup in sorted(backup_dir.glob("*.json")):
+            journal = self._read_backup_journal(backup)
+            if journal is not None and (
+                journal.get("status") in ("applying", "restored-refresh-pending")
+                or (journal.get("status") == "partial-rollback" and journal.get("refresh_pending"))
+            ):
                 return backup
         return None
 
@@ -451,10 +570,10 @@ def runtime_summary():
         "proxy_tun_readonly", "Get-NetAdapter -ErrorAction Stop | Where-Object { $_.Status -eq 'Up' -and "
         "($_.InterfaceDescription -match 'Wintun|Mihomo|Clash|sing-box' -or $_.Name -match 'Mihomo|Clash|sing-box') } "
         "| Select-Object -ExpandProperty Name | ConvertTo-Json -Compress")
+    if code != 0:
+        return "其他代理/TUN：无法确认网卡运行状态，请在其客户端核对。"
     try:
         adapters = json.loads(output) if output.strip() else []
-        if code != 0:
-            return "其他代理/TUN：无法确认网卡运行状态，请在其客户端核对。"
         if adapters:
             return "检测到活动的代理虚拟网卡：系统代理绕过不能单独覆盖 TUN，请核对路由排除。"
         code, output, _ = runner.run(

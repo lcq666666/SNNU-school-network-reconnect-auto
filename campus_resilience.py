@@ -169,10 +169,12 @@ class RecoveryController:
     """Own all recovery side effects while enabled, independently of snapshots."""
 
     def __init__(self, path: Path, ops: RecoveryOps, *, clock=time.time, log=None,
-                 policy: RecoveryPolicy | None = None):
+                 policy: RecoveryPolicy | None = None, monotonic=None):
         self.path = Path(path)
         self.ops = ops
         self.clock = clock
+        self._monotonic = monotonic
+        self._uses_custom_clock = clock is not time.time
         self.log = log or (lambda message: None)
         self.policy = policy or RecoveryPolicy()
         self.state = {"stage": "healthy", "outage_at": None, "next_action": 0,
@@ -184,6 +186,8 @@ class RecoveryController:
             if not isinstance(loaded, dict):
                 raise ValueError("恢复记录损坏，请检查 recovery.json")
             self.state.update({key: loaded[key] for key in self.state if key in loaded})
+        self._outage_mono = None
+        self._stale_reloaded_outage = self.state["outage_at"] is not None
         self.detail = "等待网络与 UU 连接检查"
         self.last_network = None
         self.last_uu = None
@@ -217,8 +221,21 @@ class RecoveryController:
                 self.state["reboot_pending"] = False
                 self.save()
 
+    def _mono_now(self, wall_now, explicit_now):
+        if self._monotonic is not None:
+            return float(self._monotonic())
+        if explicit_now is not None or self._uses_custom_clock:
+            return float(wall_now)
+        return time.monotonic()
+
+    def _clear_outage_timer(self):
+        self._outage_mono = None
+        self._stale_reloaded_outage = False
+
     def _tick(self, now=None, *, allow_reboot=False):
+        explicit_now = now
         now = self.clock() if now is None else float(now)
+        mono_now = self._mono_now(now, explicit_now)
         if self.state["reboot_pending"] and (not allow_reboot or not self.ops.reboot_ready()):
             self.cancel_pending()
         self.recover_proxy()
@@ -260,6 +277,7 @@ class RecoveryController:
             if self.state["outage_at"] is not None and (
                     self.policy.failure_samples <= 1 or self.state["stage"] == "confirming"):
                 self.state.update(stage="healthy", outage_at=None, next_action=0)
+                self._clear_outage_timer()
                 self.save()
             self.detail = "网络状态采集失败，等待复核"
             self._try_wifi_only_repair(now)
@@ -269,6 +287,7 @@ class RecoveryController:
         if network is True and uu is None and not uu_omitted:
             if self.state["outage_at"] is not None:
                 self.state.update(outage_at=None)
+                self._clear_outage_timer()
                 self.save()
             self.detail = "网络已确认，UU 状态采集失败，等待复核"
             return
@@ -277,6 +296,7 @@ class RecoveryController:
                     or self.state["reboot_pending"] or self.state["next_action"]):
                 self.state.update(stage="healthy", outage_at=None, next_action=0,
                                   reboot_pending=False)
+                self._clear_outage_timer()
                 self.save()
             self.detail = ("公网校验通过，未检测到 UU，仅守护网络" if uu_omitted else
                            "公网校验通过，UU 已建立外部连接（远端会话可用性待控制端确认）")
@@ -287,6 +307,7 @@ class RecoveryController:
             # fault.  Do not reconnect Wi-Fi or re-authenticate the portal.
             if self.state["outage_at"] is not None:
                 self.state["outage_at"] = None
+                self._clear_outage_timer()
                 self.save()
             if self.state["stage"] == "healthy":
                 self.state.update(stage="uu_observe",
@@ -340,6 +361,8 @@ class RecoveryController:
                 or self.state["stage"] in ("uu_observe", "uu_restart", "uu_wait")):
             self.state.update(stage="confirming", outage_at=now,
                               next_action=now + self.policy.confirmation_delay)
+            self._outage_mono = mono_now
+            self._stale_reloaded_outage = False
             self.save()
         self.detail = "网络或 UU 连接未恢复，阶段 %s" % self.state["stage"]
         if self._failure_samples < self.policy.failure_samples:
@@ -348,7 +371,11 @@ class RecoveryController:
             if (self.state["stage"] == "network_repair" and self.ops.recheck_degraded
                     and self._next_degraded_check is not None and now >= self._next_degraded_check):
                 self._next_degraded_check = now + 30
-                renewed = self.ops.recheck_degraded()
+                try:
+                    renewed = self.ops.recheck_degraded()
+                except Exception as exc:
+                    self.log("假在线复核未完成（%s），下轮继续检查" % type(exc).__name__)
+                    renewed = None
                 if isinstance(renewed, RepairResult) and not renewed.no_login_sent:
                     # A verified session reset can submit a new login. Restart
                     # the POST budget from that attempt, not the earlier check.
@@ -392,9 +419,21 @@ class RecoveryController:
             self.save()
             # Give the current recovery cycle one final portal/network attempt
             # before scheduling a machine restart.
-            elapsed = now - self.state["outage_at"]
+            if self._outage_mono is None:
+                if (not self._stale_reloaded_outage
+                        and self._monotonic is None
+                        and (explicit_now is not None or self._uses_custom_clock)
+                        and self.state["outage_at"] is not None):
+                    self._outage_mono = float(self.state["outage_at"])
+                else:
+                    self._outage_mono = mono_now
+                    self._stale_reloaded_outage = False
+            elapsed = max(0.0, mono_now - self._outage_mono)
             last_reboot = self.state["last_reboot"]
-            reboot_due = last_reboot is None or now - last_reboot >= 6 * 3600
+            reboot_due = (last_reboot is None
+                          or (type(last_reboot) in (int, float)
+                              and last_reboot == last_reboot
+                              and now - last_reboot >= 6 * 3600))
             if elapsed >= 900 and allow_reboot and reboot_due:
                 repair_ok = self._repair(now)
                 if repair_ok is None:

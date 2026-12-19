@@ -10,6 +10,7 @@ from urllib.parse import urljoin, urlsplit
 
 from campus_core import (E_AUTH_CAPTCHA, E_AUTH_REJECTED, LoginOutcome,
                          PortalStatus, parse_status_page)
+from campus_recovery_deadline import CampusDeadlineExpired, bounded_ocr
 
 _OCR = None
 _OCR_LOCK = threading.Lock()
@@ -163,6 +164,7 @@ def login_with_captcha(session, page_body, page_url, payload, headers,
         return None
     failure = "Portal 未确认验证码通过"
     for attempt in range(max_attempts):
+        need_refresh = False
         try:
             action, image_url, field, hidden = form
             failure = "验证码图片获取失败"
@@ -174,7 +176,6 @@ def login_with_captcha(session, page_body, page_url, payload, headers,
                 if content_type and not content_type.startswith("image/"):
                     raise ValueError("验证码响应格式异常")
                 failure = "验证码图片识别失败"
-                from campus_recovery_deadline import bounded_ocr
                 digits = bounded_ocr(recognize, image.content)
             finally:
                 image.close()
@@ -184,8 +185,10 @@ def login_with_captcha(session, page_body, page_url, payload, headers,
             failure = "验证码提交或响应读取失败"
             response = session.post(action, data=values, headers=headers,
                                     timeout=(3, 8), allow_redirects=False)
-            body, error = interpret(response)
-            response.close()
+            try:
+                body, error = interpret(response)
+            finally:
+                response.close()
             if body is None:
                 raise ValueError(error)
             result = parse_status_page(body, payload["account"])
@@ -199,17 +202,13 @@ def login_with_captcha(session, page_body, page_url, payload, headers,
             if re.search(r"密码.{0,4}(错误|有误|不正确)|账号不存在|账户不存在", body):
                 return LoginOutcome(False, "Portal 拒绝账号或密码",
                                     status=PortalStatus.NEEDS_USER, error_code=E_AUTH_REJECTED)
+            if re.search(r"锁定|冻结|次数过多|频繁", body):
+                return LoginOutcome(False, "Portal 提示账号锁定、冻结或操作频繁",
+                                    status=PortalStatus.NEEDS_USER, error_code=E_AUTH_REJECTED)
             failure = "Portal 未确认验证码通过"
-            if attempt + 1 < max_attempts:
-                # Refresh the page and image using the same session, preserving cookies.
-                page = session.get(page_url, timeout=(3, 5), allow_redirects=False)
-                try:
-                    form = captcha_form(decode(page), page_url)
-                finally:
-                    page.close()
-                if form is None:
-                    failure = "刷新后未找到验证码表单"
-                    break
+            need_refresh = attempt + 1 < max_attempts
+        except (CampusDeadlineExpired, ImportError):
+            raise
         except Exception as exc:
             # Never include OCR output, credentials, cookies or HTML in diagnostics.
             # A malformed/cross-origin form remains fail-closed; ordinary image,
@@ -218,17 +217,24 @@ def login_with_captcha(session, page_body, page_url, payload, headers,
                 return LoginOutcome(
                     False, "%s（%s），等待重试" % (failure, type(exc).__name__),
                     status=PortalStatus.NEEDS_USER, error_code=E_AUTH_CAPTCHA)
+            need_refresh = True
+
+        if need_refresh:
             try:
+                # Refresh the page and image using the same session, preserving cookies.
                 page = session.get(page_url, timeout=(3, 5), allow_redirects=False)
                 try:
                     form = captcha_form(decode(page), page_url)
                 finally:
                     page.close()
-                if form is None:
-                    break
+            except (CampusDeadlineExpired, ImportError):
+                raise
             except Exception:
                 return LoginOutcome(
                     False, "%s，刷新验证码页面失败" % failure,
                     status=PortalStatus.NEEDS_USER, error_code=E_AUTH_CAPTCHA)
+            if form is None:
+                failure = "刷新后未找到验证码表单"
+                break
     return LoginOutcome(False, "%s，等待冷却重试" % failure,
                         status=PortalStatus.NEEDS_USER, error_code=E_AUTH_CAPTCHA)

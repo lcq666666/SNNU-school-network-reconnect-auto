@@ -174,19 +174,28 @@ def enable_adapter_command(name: str) -> List[str]:
 
 
 def radio_on_command(name: str) -> List[str]:
-    """打开射频自动配置的 netsh 命令（任务指定形式）。"""
+    """启用 WLAN 自动配置的 netsh 命令（仅开 autoconfig，不等于打开软件关闭的射频；
+    真实射频开启请用 :func:`campus_wifi_radio.ensure_radio`）。"""
     return ["netsh", "wlan", "set", "autoconfig", "enabled=yes",
             "interface=%s" % name]
 
 
-def add_profile_command(ssid: str) -> List[str]:
-    """导入配置文件的 netsh 命令；XML 内容见 :func:`build_snnu_open_profile_xml`。"""
-    return ["netsh", "wlan", "add", "profile", "filename=%s.xml" % ssid]
+def add_profile_command(ssid: str, interface: Optional[str] = None) -> List[str]:
+    """导入配置文件的 netsh 命令；传入 ``interface`` 时限定目标无线网卡。"""
+    cmd = ["netsh", "wlan", "add", "profile", "filename=%s.xml" % ssid]
+    iface = (interface or "").strip()
+    if iface:
+        cmd.append("interface=%s" % iface)
+    return cmd
 
 
-def connect_command(ssid: str) -> List[str]:
-    """连接目标网络的 netsh 命令（与 F17 ``wifi_reconnect`` 同形）。"""
-    return ["netsh", "wlan", "connect", "name=%s" % ssid]
+def connect_command(ssid: str, interface: Optional[str] = None) -> List[str]:
+    """连接目标网络的 netsh 命令；传入 ``interface`` 时限定目标无线网卡。"""
+    cmd = ["netsh", "wlan", "connect", "name=%s" % ssid]
+    iface = (interface or "").strip()
+    if iface:
+        cmd.append("interface=%s" % iface)
+    return cmd
 
 
 # --------------------------------------------------------------------------- #
@@ -297,7 +306,7 @@ def plan(state: Optional[WifiAdapterState], has_profile: bool,
         steps.append(BringupStep(
             kind=STEP_RADIO_ON,
             command=tuple(radio_on_command(name)),
-            detail="打开无线网卡 %s 的射频自动配置" % name))
+            detail="启用无线网卡 %s 的 WLAN 自动配置（不改变软件射频开关；真射频开启见 campus_wifi_radio）" % name))
         causes.append("射频已关闭")
     if not has_profile:
         steps.append(BringupStep(

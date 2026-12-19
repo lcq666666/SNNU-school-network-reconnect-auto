@@ -583,7 +583,12 @@ def test_i13_rollback_failure_is_reported_without_storm():
     rig.step(IU, H)                                 # 切换执行 → WIFI_SWITCHING
     assert rig.manager.state is FailoverState.WIFI_SWITCHING
 
-    step = rig.step(H, H)                           # 有线恢复 → 撤销切换（执行失败）
+    blocked = rig.step(H, H)                        # 有线刚恢复：旧证明已失效，先拦下并触发重验
+    assert blocked.result.state is FailoverState.WIFI_SWITCHING
+    assert [r.payload["target"] for r in rig.executed_kinds(OpKind.METRIC_WRITE)] == ["wifi"]
+    assert PATH_ETHERNET in [r.role for r in blocked.tick.verify_requests]
+
+    step = rig.step(H, H)                           # 以太网已新鲜验证 → 撤销切换（执行失败）
     targets = [r.payload["target"] for r in rig.executed_kinds(OpKind.METRIC_WRITE)]
     assert targets == ["wifi", "ethernet"], "必须尝试回退以太网"
     assert step.result.executed == [], "回退失败不得谎报已执行"

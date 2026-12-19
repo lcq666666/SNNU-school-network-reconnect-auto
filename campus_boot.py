@@ -6,12 +6,60 @@ import io
 import json
 import os
 import subprocess
+import tempfile
 import zipfile
+from pathlib import Path
 
 from campus_install import data_directory
 
 WINLOGON = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
 AUTOLOGON_URL = "https://download.sysinternals.com/files/AutoLogon.zip"
+MAX_AUTOLOGON_BYTES = 3 * 1024 * 1024
+
+
+def _split_rdns(subject: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    escaped = False
+    for ch in subject:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+        elif ch == "\\":
+            buf.append(ch)
+            escaped = True
+        elif ch == '"':
+            in_quotes = not in_quotes
+            buf.append(ch)
+        elif ch == "," and not in_quotes:
+            token = "".join(buf).strip()
+            if token:
+                parts.append(token)
+            buf = []
+        else:
+            buf.append(ch)
+    token = "".join(buf).strip()
+    if token:
+        parts.append(token)
+    return parts
+
+
+def _has_microsoft_org_rdn(subject: object) -> bool:
+    if not isinstance(subject, str) or not subject.strip():
+        return False
+    org_values: list[str] = []
+    for token in _split_rdns(subject):
+        if "=" not in token:
+            continue
+        key, value = token.split("=", 1)
+        key = key.strip().upper()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+            value = value[1:-1]
+        if key == "O":
+            org_values.append(value)
+    return org_values == ["Microsoft Corporation"]
 
 
 def autologon_ready():
@@ -31,38 +79,64 @@ def lock_after_boot():
 
 
 def prepare_autologon(session):
-    response = session.get(AUTOLOGON_URL, timeout=(5, 30))
+    response = session.get(AUTOLOGON_URL, timeout=(5, 30), stream=True)
+    payload = bytearray()
     try:
-        if response.status_code != 200 or len(response.content) > 3 * 1024 * 1024:
+        if response.status_code != 200:
             raise OSError("微软自动登录工具下载失败")
-        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
-            entry = archive.getinfo("Autologon64.exe")
-            if entry.file_size > 3 * 1024 * 1024:
-                raise ValueError("微软自动登录工具文件大小异常")
-            content = archive.read(entry)
+        length_header = (getattr(response, "headers", None) or {}).get("Content-Length")
+        if length_header is not None and str(length_header).strip().isdigit():
+            if int(str(length_header).strip()) > MAX_AUTOLOGON_BYTES:
+                raise OSError("微软自动登录工具下载失败")
+        for chunk in response.iter_content(chunk_size=65536):
+            if not chunk:
+                continue
+            if len(payload) + len(chunk) > MAX_AUTOLOGON_BYTES:
+                raise OSError("微软自动登录工具下载失败")
+            payload.extend(chunk)
     finally:
         response.close()
     directory = data_directory() / "tools"
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / "Autologon64.exe"
-    target.write_bytes(content)
-    literal = str(target).replace("'", "''")
-    # Some Windows PowerShell 5 installations preload this type data twice.
-    # Remove only that child process's formatting metadata before module autoload.
-    script = ("Remove-TypeData -TypeName System.Security.AccessControl.ObjectSecurity "
-              "-ErrorAction SilentlyContinue; "
-              "$signature = Get-AuthenticodeSignature -LiteralPath '" + literal + "'; "
-              "[pscustomobject]@{Status=$signature.Status.ToString(); "
-              "Signer=$signature.SignerCertificate.Subject} | ConvertTo-Json -Compress")
-    environment = os.environ.copy()
-    environment.pop("PSModulePath", None)
-    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                            capture_output=True, timeout=20, check=True, env=environment,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    signature = json.loads(result.stdout.decode("utf-8-sig"))
-    if signature.get("Status") != "Valid" or "O=Microsoft Corporation" not in signature.get("Signer", ""):
-        target.unlink(missing_ok=True)
-        raise ValueError("微软自动登录工具数字签名校验失败")
+    temp_fd, temp_name = tempfile.mkstemp(dir=directory, prefix=".autologon-", suffix=".tmp")
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(temp_fd, "wb") as handle:
+            with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                entry = archive.getinfo("Autologon64.exe")
+                if entry.file_size > MAX_AUTOLOGON_BYTES:
+                    raise ValueError("微软自动登录工具文件大小异常")
+                written = 0
+                with archive.open(entry) as src:
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > MAX_AUTOLOGON_BYTES:
+                            raise ValueError("微软自动登录工具文件大小异常")
+                        handle.write(chunk)
+        literal = str(temp_path).replace("'", "''")
+        # Some Windows PowerShell 5 installations preload this type data twice.
+        # Remove only that child process's formatting metadata before module autoload.
+        script = ("Remove-TypeData -TypeName System.Security.AccessControl.ObjectSecurity "
+                  "-ErrorAction SilentlyContinue; "
+                  "$signature = Get-AuthenticodeSignature -LiteralPath '" + literal + "'; "
+                  "[pscustomobject]@{Status=$signature.Status.ToString(); "
+                  "Signer=$signature.SignerCertificate.Subject} | ConvertTo-Json -Compress")
+        environment = os.environ.copy()
+        environment.pop("PSModulePath", None)
+        result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                                capture_output=True, timeout=20, check=True, env=environment,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        signature = json.loads(result.stdout.decode("utf-8-sig"))
+        if signature.get("Status") != "Valid" or not _has_microsoft_org_rdn(signature.get("Signer")):
+            raise ValueError("微软自动登录工具数字签名校验失败")
+        os.replace(temp_path, target)
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
     return target
 
 

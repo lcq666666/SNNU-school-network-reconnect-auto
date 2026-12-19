@@ -249,6 +249,7 @@ class PriorityPage(QWidget):
         self._drag_index: Optional[int] = None
         self._drag_start_y = 0
         self._row_height = 64
+        self._rendered_signature: Optional[tuple] = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(30, 26, 30, 30)
@@ -304,9 +305,14 @@ class PriorityPage(QWidget):
         candidates: Optional[Sequence[str]] = None,
     ) -> None:
         """Replace rows/candidates with a fresh controller snapshot."""
-        self._entries = list(entries)
-        if candidates is not None:
-            self._candidates = list(candidates)
+        new_entries = list(entries)
+        new_candidates = (self._candidates if candidates is None
+                          else list(candidates))
+        signature = (tuple(new_entries), tuple(new_candidates))
+        if signature == self._rendered_signature:
+            return
+        self._entries = new_entries
+        self._candidates = new_candidates
         self._rebuild()
 
     # -- row construction ---------------------------------------------------
@@ -371,6 +377,7 @@ class PriorityPage(QWidget):
         return row
 
     def _rebuild(self) -> None:
+        self._drag_index = None
         self._list.clear()
         for index, entry in enumerate(self._entries):
             item = QListWidgetItem()
@@ -382,6 +389,7 @@ class PriorityPage(QWidget):
                 self._row_height = max(40, item.sizeHint().height())
         self._list.setVisible(bool(self._entries))
         self._empty.setVisible(not self._entries)
+        self._rendered_signature = (tuple(self._entries), tuple(self._candidates))
 
     # -- drag sorting -------------------------------------------------------
     def eventFilter(self, watched, event):  # noqa: N802 - Qt naming

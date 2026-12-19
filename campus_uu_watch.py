@@ -9,31 +9,35 @@ from campus_resilience_windows import _external, _windows_output
 from campus_windows import split_command_line
 
 CLIENTS = ("gameviewer.exe", "gameviewerlauncher.exe")
+FAMILY_PREFIXES = ("gameviewer", "uuyc")
+SAFE_LAUNCH_FLAGS = frozenset(("--auto-run", "--minimized", "-minimized", "--silent", "--background"))
 
 
 def evidence():
     """Count established sockets, never interpret a UDP binding as a session."""
-    rows = list(csv.reader(_windows_output("tasklist.exe", "/FO", "CSV", "/NH").splitlines()))
+    raw_lines = [line for line in _windows_output("tasklist.exe", "/FO", "CSV", "/NH").splitlines()
+                 if line.strip()]
+    rows = list(csv.reader(raw_lines))
     if not rows or any(len(r) < 2 or not r[1].isdigit() for r in rows):
         raise ValueError("tasklist")
     names = {r[1]: r[0].lower() for r in rows}
     clients = {int(pid) for pid, name in names.items() if name in CLIENTS}
-    client = background = other = udp = established = 0
+    client = background = other = udp = tcp_udp_rows = 0
     for line in _windows_output("netstat.exe", "-ano").splitlines():
         f = line.split()
         if not f or f[0] not in ("TCP", "UDP"):
             continue
         if len(f) != (5 if f[0] == "TCP" else 4) or not f[-1].isdigit():
             raise ValueError("netstat")
+        tcp_udp_rows += 1
         name = names.get(f[-1], "")
         if f[0] == "UDP":
-            udp += int(name.startswith("gameviewer"))
+            udp += int(name.startswith(FAMILY_PREFIXES))
             continue
         if f[3] != "ESTABLISHED":
             continue
-        established += 1
         host, port = f[2].rsplit(":", 1)
-        if not name.startswith("gameviewer") or not _external(host.strip("[]")):
+        if not name.startswith(FAMILY_PREFIXES) or not _external(host.strip("[]")):
             continue
         if name in CLIENTS:
             client += 1
@@ -41,18 +45,27 @@ def evidence():
             background += 1
         else:
             other += 1
-    if not established:
+    if not tcp_udp_rows:
         raise ValueError("incomplete connection table")
     return clients, client, background, other, udp
 
 
 def safe_command(status):
     args = split_command_line(launch_command(status))
-    if (not args or args[1:] not in ([], ["--auto-run"])
-            or not ntpath.isabs(args[0]) or ntpath.splitdrive(args[0])[0][1:] != ":"
-            or ntpath.basename(args[0]).lower() not in CLIENTS or '"' in args[0]):
+    if not args:
         return ""
-    return f'"{args[0]}" --auto-run'
+    exe = args[0]
+    drive = ntpath.splitdrive(exe)[0]
+    basename = ntpath.basename(exe).lower()
+    if (not ntpath.isabs(exe) or len(drive) != 2 or drive[1] != ":"
+            or not drive[0].isalpha() or basename not in CLIENTS or '"' in exe):
+        return ""
+    flags = args[1:]
+    if any(flag.lower() not in SAFE_LAUNCH_FLAGS for flag in flags):
+        return ""
+    if not flags:
+        return f'"{exe}" --auto-run' if basename == "gameviewer.exe" else f'"{exe}"'
+    return f'"{exe}" ' + " ".join(flags)
 
 
 class Wake:
@@ -75,7 +88,9 @@ class Wake:
             else:
                 if self.since is None or self.last is None or now - self.last > 120:
                     self.since = now
-                if not self.warned and now - (self.sent if self.sent is not None else self.since) >= 120:
+                anchor = (self.sent if (self.sent is not None and self.sent >= self.since)
+                          else self.since)
+                if not self.warned and now - anchor >= 120:
                     self.warned = True
                     app.log.warning("[UU复核] 持续无客户端外连，保留进程，请人工核实")
                     app.notify("UU 外连仍未恢复", "已保留远控进程，请从控制端核实会话。")
@@ -106,11 +121,11 @@ class Wake:
                     or pids != {p.pid for p in status.user_processes}):
                 app.log.info("[UU复核] 连接、进程或开关发生变化，跳过唤起")
                 return False
-            guard.mark()
-            if sustained:
-                self.sent = self.clock()
             if not ops.launch(command):
                 app.notify("UU 唤起失败", "已保留原进程，请核实远控状态。")
                 return False
+            guard.mark()
+            if sustained:
+                self.sent = self.clock()
             app.log.info("[UU复核] 已请求无清退唤起，等待客户端外连")
             return True

@@ -38,6 +38,8 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import inspect
 import json
 import logging
 import os
@@ -795,6 +797,15 @@ def _notification_page(title, body) -> str:
     return "overview"
 
 
+_UU_STATE_INIT_LOCK = threading.Lock()
+
+
+def _is_installed_app(exe_path: Optional[Path] = None) -> bool:
+    """Detect standard installed layout via installation markers rather than folder name."""
+    exe_dir = Path(exe_path if exe_path is not None else sys.executable).resolve().parent
+    return (exe_dir / "unins000.exe").is_file() or (exe_dir / "_internal").is_dir()
+
+
 class TrayApp:
     def __init__(self, log, *, config=None):
         self.log = log
@@ -855,6 +866,14 @@ class TrayApp:
         self._ui_actions: "queue.Queue" = queue.Queue()
         self._ui_pump_id = None
         self._startup_timer = None
+        self._auto_switch_timer = None
+        self._v06_uu_lock = threading.Lock()
+        self._clash_heal_lock = threading.Lock()
+        self._clash_heal_next_at = 0.0
+        self._clash_last_endpoint_ok = False
+        self._uu_tier2_last_direct_ok = None
+        self._failover_executor_cfg = None
+        self._last_snapshot_signature = None
 
         # ---- V0.3 P6 故障切换桥接（默认仅监测；AUTO 需显式授权才接入执行器）----
         #: 只读快照提供者（注入点）。P7.5-1 起**默认指向真实三轴观测**
@@ -945,6 +964,23 @@ class TrayApp:
         self._update_opener = webbrowser.open
 
     # ---------- 故障切换桥接（V0.3 P6）----------
+    @staticmethod
+    def _executor_config_signature(cfg: dict) -> tuple:
+        return (
+            cfg.get("ssid"), cfg.get("port"), cfg.get("yys", "mobile"),
+            cfg.get("account_format", "plain"), cfg.get("interface"),
+            cfg.get("profile"), cfg.get("interval"), cfg.get("threshold"),
+            cfg.get("cooldown"), cfg.get("recovery_probe_interval"),
+            cfg.get("recovery_failure_threshold"), cfg.get("auth_retry_cooldown"),
+        )
+
+    def _uu_state_lock(self):
+        lock = getattr(self, "_v06_uu_lock", None)
+        if lock is None:
+            with _UU_STATE_INIT_LOCK:
+                lock = self.__dict__.setdefault("_v06_uu_lock", threading.Lock())
+        return lock
+
     def _build_failover_bridge(self) -> TrayFailoverBridge:
         """按当前配置构造故障切换桥接（默认**仅监测**）。
 
@@ -959,6 +995,7 @@ class TrayApp:
             failure_threshold=int(self._threshold()),
             auth_cooldown=self._failover_auth_cooldown())
         controller = self._build_dual_path_controller()
+        self._failover_executor_cfg = self._executor_config_signature(cfg)
         return TrayFailoverBridge(
             mode=cfg.get("failover_mode", "MONITOR"),
             lock_target=cfg.get("failover_lock"),
@@ -1177,6 +1214,15 @@ class TrayApp:
             return None
         self._remote_poll(now)      # V0.3 P7：先刷新远控状态（按间隔节流）
         snapshot = self._build_failover_snapshot(online)
+        from campus_tray_observer import snapshot_signature
+        sig = snapshot_signature(snapshot)
+        prev_sig = getattr(self, "_last_snapshot_signature", None)
+        if sig:
+            if prev_sig is not None and sig != prev_sig:
+                invalidate = getattr(bridge, "invalidate_executor", None)
+                if callable(invalidate):
+                    invalidate()
+            self._last_snapshot_signature = sig
         observation = getattr(self, "last_observation", None)
         trusted = bool(observation is not None and observation.trusted)
         obs_mode = (str(getattr(observation, "mode", "") or "")
@@ -1215,13 +1261,15 @@ class TrayApp:
             else:
                 self.log.info("三轴快照不可信（%s）：本轮不执行任何网络副作用",
                               reason)
-        elif (self.config.get("remote_restart_enabled", False)
-              and not getattr(self, "_v06_had_outage", False)
-              and getattr(getattr(snapshot, "ethernet", None), "state", None) is not HealthState.HEALTHY
-              and getattr(getattr(snapshot, "wifi", None), "state", None) in (
-                  HealthState.CAPTIVE_PORTAL, HealthState.INTERNET_UNREACHABLE, HealthState.DNS_FAILURE)):
-            # 系统 TCP 探测仍可能显示在线。用绑定 Wi-Fi 的证据登记掉线。
-            self._note_outage_for_uu()
+        elif self.config.get("remote_restart_enabled", False):
+            with self._uu_state_lock():
+                already_outage = bool(getattr(self, "_v06_had_outage", False))
+            if (not already_outage
+                    and getattr(getattr(snapshot, "ethernet", None), "state", None) is not HealthState.HEALTHY
+                    and getattr(getattr(snapshot, "wifi", None), "state", None) in (
+                        HealthState.CAPTIVE_PORTAL, HealthState.INTERNET_UNREACHABLE, HealthState.DNS_FAILURE)):
+                # 系统 TCP 探测仍可能显示在线。用绑定 Wi-Fi 的证据登记掉线。
+                self._note_outage_for_uu()
         result = bridge.tick(now, snapshot)
         self.failover_status = bridge.status()
         if result is not None and result.executed:
@@ -1294,8 +1342,13 @@ class TrayApp:
             finally:
                 busy.clear()
 
-        threading.Thread(target=_run, daemon=True,
-                         name="campus-path-verify").start()
+        try:
+            threading.Thread(target=_run, daemon=True,
+                             name="campus-path-verify").start()
+        except Exception as exc:
+            self.log.warning("[恢复] 接口受限验证线程启动失败：%s", type(exc).__name__)
+            controller.cancel_verifications(requests)
+            busy.clear()
 
     def _uu_recovery_after_verification(self, follow, verification):
         """恢复流水线的**最后一步**：验证通过 ⇒ 无清退唤起 UU 远程（默认关闭）。"""
@@ -1304,10 +1357,12 @@ class TrayApp:
         request = getattr(follow, "uu_request", None)
         if request is None:
             return
-        had_outage = bool(getattr(self, "_v06_had_outage", False))
-        was_running = bool(getattr(self, "_v06_uu_was_running", False))
-        self._v06_had_outage = False
-        self._v06_uu_was_running = False
+        with self._uu_state_lock():
+            had_outage = bool(getattr(self, "_v06_had_outage", False))
+            was_running = bool(getattr(self, "_v06_uu_was_running", False))
+            if not had_outage or not was_running:
+                self._v06_had_outage = False
+                self._v06_uu_was_running = False
         if not getattr(follow, "schedules_uu_restart", False):
             self.log.info("[恢复] 已满足恢复条件，但 UU 自动恢复未开启"
                           "（remote_restart_enabled=False）：不清退")
@@ -1328,6 +1383,11 @@ class TrayApp:
         if not _decision.should_restart:
             self.log.info("[UU V0.6] 不重启：%s", _decision.reason)
             return
+        with self._uu_state_lock():
+            if not getattr(self, "_v06_had_outage", False) or not getattr(self, "_v06_uu_was_running", False):
+                return
+            self._v06_had_outage = False
+            self._v06_uu_was_running = False
         self._uu_recovery_async(request, verification)
 
     def _uu_recovery_async(self, request, verification):
@@ -1371,8 +1431,12 @@ class TrayApp:
             finally:
                 busy.clear()
 
-        threading.Thread(target=_run, daemon=True,
-                         name="campus-uu-recovery").start()
+        try:
+            threading.Thread(target=_run, daemon=True,
+                             name="campus-uu-recovery").start()
+        except Exception as exc:
+            busy.clear()
+            self.log.warning("[恢复] UU 恢复线程启动失败：%s", type(exc).__name__)
 
     def _schedule_uu_tier2_check(self, ops, status) -> None:
         """Tier1 重启后 60 秒再确认一次，未回来则升 Tier2（同一事件升级）。"""
@@ -1381,12 +1445,20 @@ class TrayApp:
 
         def _check():
             try:
+                if self.stop_event.is_set() or self._cancelled():
+                    return
                 from campus_remote_app import discover as _discover3
 
                 after = _discover3(ops)
                 names = {proc.name for proc in after.user_processes}
                 try:
-                    _ok, _detail = engine.internet_ok(engine.direct_session())
+                    _sess = engine.direct_session()
+                    try:
+                        _ok, _detail = engine.internet_ok(_sess)
+                    finally:
+                        _close = getattr(_sess, "close", None)
+                        if callable(_close):
+                            _close()
                 except Exception:
                     _ok = False
                 confirmed = uu_confirm_back(
@@ -1396,7 +1468,11 @@ class TrayApp:
                     self.log.info("[UU] %s", decision.reason)
                     return
                 self.log.warning("[UU] %s", decision.reason)
-                self._uu_tier2_restart(ops, status)
+                self._uu_tier2_last_direct_ok = bool(_ok)
+                try:
+                    self._uu_tier2_restart(ops, status)
+                finally:
+                    self._uu_tier2_last_direct_ok = None
             except Exception as exc:  # noqa: BLE001
                 self.log.warning("[UU] Tier2 检查异常：%s", type(exc).__name__)
 
@@ -2096,8 +2172,12 @@ class TrayApp:
             finally:
                 busy.clear()
 
-        threading.Thread(target=_run, daemon=True,
-                         name="campus-manual-verify-refresh").start()
+        try:
+            threading.Thread(target=_run, daemon=True,
+                             name="campus-manual-verify-refresh").start()
+        except Exception as exc:
+            busy.clear()
+            self.log.warning("刷新 %s 接口信息线程启动失败：%s", role, type(exc).__name__)
 
     def _manual_verify_async(self, role: str, request) -> None:
         """在独立短命线程里执行一次**手动**接口受限验证，并把证据交回整合层。"""
@@ -2166,8 +2246,12 @@ class TrayApp:
             finally:
                 busy.clear()
 
-        threading.Thread(target=_confirm_and_restart, daemon=True,
-                         name="campus-manual-uu-confirm").start()
+        try:
+            threading.Thread(target=_confirm_and_restart, daemon=True,
+                             name="campus-manual-uu-confirm").start()
+        except Exception as exc:
+            busy.clear()
+            self.log.warning("UU 重启确认线程启动失败：%s", type(exc).__name__)
 
     def _manual_uu_restart_async(self) -> None:
         busy = getattr(self, "_manual_uu_busy", None)
@@ -2186,8 +2270,12 @@ class TrayApp:
             finally:
                 busy.clear()
 
-        threading.Thread(target=_run, daemon=True,
-                         name="campus-manual-uu").start()
+        try:
+            threading.Thread(target=_run, daemon=True,
+                             name="campus-manual-uu").start()
+        except Exception as exc:
+            busy.clear()
+            self.log.warning("手动 UU 重启线程启动失败：%s", type(exc).__name__)
 
     def _manual_uu_restart_run(self) -> None:
         from campus_remote_app import restart_after_verified_recovery
@@ -2292,7 +2380,11 @@ class TrayApp:
             finally:
                 self._remote_probe_busy.clear()
 
-        threading.Thread(target=poll, name="campus-remote-probe", daemon=True).start()
+        try:
+            threading.Thread(target=poll, name="campus-remote-probe", daemon=True).start()
+        except Exception as exc:
+            self._remote_probe_busy.clear()
+            self.log.warning("远控探测线程启动失败：%s", type(exc).__name__)
 
     def apply_remote_guard(self, enabled: bool) -> bool:
         """开关远控探测（方案 §7.3；关闭后不再探测，也不推迟切回）。"""
@@ -2585,8 +2677,12 @@ class TrayApp:
             finally:
                 self._power_guard_busy.clear()
 
-        threading.Thread(target=_run, daemon=True,
-                         name="campus-power-guard").start()
+        try:
+            threading.Thread(target=_run, daemon=True,
+                             name="campus-power-guard").start()
+        except Exception as exc:
+            self._power_guard_busy.clear()
+            self.log.warning("电源保护线程启动失败：%s", type(exc).__name__)
 
     def on_open_power_settings(self):
         """Open the Windows power settings page for the actionable sleep item."""
@@ -2659,16 +2755,29 @@ class TrayApp:
 
     def update_config(self, changes: dict) -> int:
         """应用配置变更并提升配置版本（使在途任务的旧结果失效）。"""
+        standby_to_clear = None
         with self._config_lock:
             self.config.update(changes)
             self._config_version += 1
+            if changes.get("paused") is True or changes.get("lifeline_enabled") is False:
+                self._standby_detail = None
+                standby_to_clear = getattr(self, "_hot_standby", None)
             if (changes.get("paused") is True or changes.get("lifeline_enabled") is False
                     or changes.get("lifeline_reboot_enabled") is False):
                 controller = getattr(self, "_lifeline", None)
                 if controller is not None:
-                    threading.Thread(target=controller.cancel_pending, daemon=True,
-                                     name="campus-cancel-reboot").start()
-            return self._config_version
+                    try:
+                        threading.Thread(target=controller.cancel_pending, daemon=True,
+                                         name="campus-cancel-reboot").start()
+                    except Exception as exc:
+                        self.log.warning("取消重启任务线程启动失败：%s", type(exc).__name__)
+            version = self._config_version
+        if standby_to_clear is not None:
+            try:
+                standby_to_clear.clear()
+            except Exception as exc:
+                self.log.warning("清理无线热备状态失败：%s", type(exc).__name__)
+        return version
 
     def config_version(self) -> int:
         return self._config_version
@@ -2779,9 +2888,18 @@ class TrayApp:
         if self.session is None:
             self.session = direct_session()
         try:
-            _ssid, _wstate = engine.wifi_state()
-            if _ssid != cfg.get("ssid", "SNNU"):
-                self._wifi_bringup(cfg.get("ssid", "SNNU"))
+            iface = (cfg.get("interface") or "").strip() or None
+            target_ssid = (cfg.get("ssid") or "SNNU").strip() or "SNNU"
+            _ssid, _wstate = engine.wifi_state(iface)
+            if _ssid != target_ssid:
+                auto_ok = (bool(cfg.get("auto_switch_authorized", False))
+                           and cfg.get("failover_mode") == "AUTO")
+                disconnected = (not _ssid
+                                and str(_wstate or "").strip().casefold() in DISCONNECTED_STATES)
+                if auto_ok or (disconnected and (
+                        bool(cfg.get("auto_wifi_radio_enabled", False))
+                        or bool(getattr(self, "_repair_override", False)))):
+                    self._wifi_bringup(target_ssid, interface=iface)
         except Exception:
             pass
         options = RepairOptions.from_mapping(cfg)
@@ -3150,8 +3268,11 @@ class TrayApp:
                 self.set_state("offline", "公网探测失败（%d/%d）"
                                % (self.state["failures"], threshold))
             return self._next_probe_time(now)
-        if self.config.get("remote_restart_enabled", False) and not getattr(self, "_v06_had_outage", False):
-            self._note_outage_for_uu()
+        if self.config.get("remote_restart_enabled", False):
+            with self._uu_state_lock():
+                already_outage = bool(getattr(self, "_v06_had_outage", False))
+            if not already_outage:
+                self._note_outage_for_uu()
         # ---- P7.5-1（F75-02）：后台**永不**自动认证 ----
         # 旧实现在此调用 V0.2 的 ``_run_repair()``（Portal POST + Wi-Fi 重连），
         # 于是 MONITOR / LOCKED 下也会出现第二个副作用源。修复后：自动副作用
@@ -3246,8 +3367,12 @@ class TrayApp:
             finally:
                 busy.clear()
 
-        threading.Thread(target=_run, daemon=True,
-                         name="campus-clash-check").start()
+        try:
+            threading.Thread(target=_run, daemon=True,
+                             name="campus-clash-check").start()
+        except Exception as exc:
+            busy.clear()
+            self.log.warning("[Clash] 双轴检查线程启动失败：%s", type(exc).__name__)
 
 
     # ---------- V0.6：双轴 Clash 自愈 / Wi-Fi 自启 / UU 两档 ----------
@@ -3268,7 +3393,6 @@ class TrayApp:
         只读探测（进程列表），失败时如实记 ``was_running=False``，不抛异常；
         假死诊断行（PID + TCP 状态）一并记入日志，绝不含凭据。
         """
-        self._v06_had_outage = True
         was_running = False
         try:
             ops = self._get_remote_app_ops()
@@ -3289,7 +3413,9 @@ class TrayApp:
         except Exception as exc:
             self.log.warning("[UU 诊断] 断网时读取 UU 进程失败：%s",
                              type(exc).__name__)
-        self._v06_uu_was_running = was_running
+        with self._uu_state_lock():
+            self._v06_had_outage = True
+            self._v06_uu_was_running = was_running
         self.log.info("[UU] 断网段开始：UU 恢复前在运行=%s", was_running)
 
     def _dual_axis_clash_check(self, direct_ok: bool) -> None:
@@ -3348,6 +3474,7 @@ class TrayApp:
                              attempts, plan.reason)
             if (plan.actions and self.config.get("clash_auto_proxy") is True and not self._cancelled()
                     and not self._repair_busy.is_set() and not self.config.get("lifeline_enabled", False)):
+                self._clash_last_endpoint_ok = bool(endpoint_ok)
                 applied = self._clash_heal_execute(plan)
                 self._clash_heal_attempts = attempts + 1
                 if applied:
@@ -3357,7 +3484,7 @@ class TrayApp:
         except Exception as exc:  # noqa: BLE001 - 自愈不得影响监测
             self.log.warning("[Clash] 双轴自愈异常：%s", type(exc).__name__)
 
-    def _clash_heal_execute(self, plan) -> bool:
+    def _clash_heal_execute(self, plan, *, endpoint_ok: Optional[bool] = None) -> bool:
         """执行一次 Clash 自愈计划（toggle / restart_verge）。
 
         注入点 ``_clash_heal_ops``（须有 ``execute(plan) -> bool``）供离线
@@ -3369,28 +3496,52 @@ class TrayApp:
         if os.name != "nt":
             self.log.warning("[Clash] 非 Windows：跳过自愈执行 %s", plan.actions)
             return False
-        if self.config.get("clash_auto_proxy") is not True:
+        cfg = self.get_config()
+        if cfg.get("clash_auto_proxy") is not True:
             return False
-        if self._cancelled() or self._repair_busy.is_set() or self.config.get("lifeline_enabled", False):
+        if self._cancelled() or self._repair_busy.is_set() or cfg.get("lifeline_enabled", False):
             return False
+        ep_ok = bool(getattr(self, "_clash_last_endpoint_ok", False)
+                     if endpoint_ok is None else endpoint_ok)
         ok = True
         for action in plan.actions:
             if action == "toggle_system_proxy":
+                if cfg.get("allow_manual_proxy_recovery") is not True or not ep_ok:
+                    self.log.info("[Clash] 跳过系统代理开关（需授权且代理端点可达）")
+                    ok = False
+                    continue
+                lock = getattr(self, "_clash_heal_lock", None)
+                if lock is None:
+                    lock = self.__dict__.setdefault("_clash_heal_lock", threading.Lock())
+                if not lock.acquire(blocking=False):
+                    ok = False
+                    continue
                 try:
-                    from campus_resilience_windows import cycle_system_proxy
-                    ok = cycle_system_proxy(data_directory() / "recovery.json", pause=_REAL_SLEEP)
-                    self.log.info("[Clash] 系统代理开关一次：%s",
-                                  "成功" if ok else "失败")
+                    now = time.monotonic()
+                    if self._repair_busy.is_set() or now < getattr(self, "_clash_heal_next_at", 0.0):
+                        ok = False
+                        continue
+                    self._clash_heal_next_at = now + 300.0
+                    self._repair_busy.set()
+                    try:
+                        from campus_resilience_windows import cycle_system_proxy
+                        ok = cycle_system_proxy(data_directory() / "recovery.json", pause=_REAL_SLEEP)
+                        self.log.info("[Clash] 系统代理开关一次：%s",
+                                      "成功" if ok else "失败")
+                    finally:
+                        self._repair_busy.clear()
                 except Exception as exc:  # noqa: BLE001
                     self.log.warning("[Clash] 开关系统代理失败：%s",
                                      type(exc).__name__)
                     ok = False
+                finally:
+                    lock.release()
             elif action == "restart_verge":
                 self.log.warning("[Clash] 需要在客户端检查代理；未自动停止代理进程")
                 ok = False
         return ok
 
-    def _wifi_bringup(self, ssid: str):
+    def _wifi_bringup(self, ssid: str, interface: Optional[str] = None):
         """V0.6 Wi-Fi 自启链：网卡启用 → 射频开 → profile → 连接 → 等 IP。
 
         只在 Windows 上执行；返回 :class:`BringupResult` 或 ``None``
@@ -3401,55 +3552,98 @@ class TrayApp:
             return None
         try:
             import subprocess
-            import tempfile
+            from campus_saved_wifi import saved_wifi
+            from campus_wifi_bringup import (
+                BringupResult, STEP_CONNECT, STEP_ENSURE_PROFILE, STEP_RADIO_ON,
+                adapter_state_from_netsh_text, add_profile_command,
+                connect_command, plan as _plan,
+            )
 
-
+            iface = (interface or self.get_config().get("interface") or "").strip() or None
             code, text = engine._run_console(
                 ["netsh", "wlan", "show", "interfaces"])
-            from campus_wifi_bringup import adapter_state_from_netsh_text
+            state = adapter_state_from_netsh_text(text, ssid, interface=iface)
+            if state is not None and not iface:
+                iface = (state.name or "").strip() or None
 
-            state = adapter_state_from_netsh_text(text, ssid)
-            from campus_wifi_bringup import plan as _plan
-
-            has_profile = False
-            try:
-                _code, _out = engine._run_console(
-                    ["netsh", "wlan", "show", "profiles"])
-                has_profile = ssid in (_out or "")
-            except Exception:
-                has_profile = False
+            profiles = saved_wifi(engine._run_console, iface)
+            if profiles is None:
+                self.log.warning("[Wi-Fi 自启] 无法枚举已保存配置，已中止（避免覆盖现有 profile）")
+                return BringupResult(ok=False, failed_step=STEP_ENSURE_PROFILE,
+                                     detail="无法读取已保存 Wi-Fi 配置，已中止自启")
+            has_profile = ssid in profiles
             bringup_plan = _plan(state, has_profile, ssid)
+            if any(step.kind == STEP_RADIO_ON for step in bringup_plan.steps):
+                from campus_network import resolve_roles
+                from campus_wifi_radio import ensure_radio
+                from tools import netdiag
+                try:
+                    report = netdiag.collect_wifi_binding(netdiag.PowerShellRunner(timeout=10))
+                    wifi_adapter = resolve_roles(report, engine._load_adapters_config()).get("wifi")
+                    if wifi_adapter is None or not ensure_radio(self, wifi_adapter):
+                        return BringupResult(ok=False, failed_step=STEP_RADIO_ON,
+                                             detail="无线射频未打开或未授权，已中止自启")
+                except Exception as exc:
+                    return BringupResult(ok=False, failed_step=STEP_RADIO_ON,
+                                         detail="无线射频开启失败：%s" % (exc or type(exc).__name__))
+            steps = []
+            for step in bringup_plan.steps:
+                if step.kind == STEP_RADIO_ON:
+                    continue
+                if step.kind == STEP_ENSURE_PROFILE:
+                    steps.append(dataclasses.replace(
+                        step, command=tuple(add_profile_command(ssid, interface=iface))))
+                elif step.kind == STEP_CONNECT:
+                    steps.append(dataclasses.replace(
+                        step, command=tuple(connect_command(ssid, interface=iface))))
+                else:
+                    steps.append(step)
+            bringup_plan = dataclasses.replace(bringup_plan, steps=tuple(steps))
 
             class _Ops:
-                def __init__(self, owner):
+                def __init__(self, owner, target_iface):
                     self.owner = owner
+                    self.iface = target_iface
 
                 def run(self, cmd):
                     cmd = list(cmd)
-                    if "add" in cmd and "profile" in cmd:
-                        xml_path = Path(tempfile.gettempdir()) / ("%s.xml" % ssid)
-                        xml_path.write_text(
-                            build_snnu_open_profile_xml(ssid), encoding="utf-8")
-                        cmd = [c if c != "%s.xml" % ssid else str(xml_path)
-                               for c in cmd]
-                    done = subprocess.run(cmd, capture_output=True,
-                                          timeout=20,
-                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                    return done.returncode, done.stdout.decode(
-                        "gbk", errors="replace")
+                    temp_xml = None
+                    try:
+                        if "add" in cmd and "profile" in cmd:
+                            fd_xml = tempfile.NamedTemporaryFile(
+                                mode="w", encoding="utf-8", suffix=".xml", delete=False)
+                            temp_xml = Path(fd_xml.name)
+                            with fd_xml as stream:
+                                stream.write(build_snnu_open_profile_xml(ssid))
+                            cmd = [
+                                ("filename=%s" % temp_xml) if c == "filename=%s.xml" % ssid else c
+                                for c in cmd
+                            ]
+                        done = subprocess.run(
+                            cmd, capture_output=True, timeout=20,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                        output = engine._decode_console(
+                            (done.stdout or b"") + (done.stderr or b""))
+                        return done.returncode, output
+                    finally:
+                        if temp_xml is not None:
+                            temp_xml.unlink(missing_ok=True)
 
                 def wait_ip(self):
                     for _ in range(10):
+                        if self.owner._cancelled() or self.owner.stop_event.is_set():
+                            return False
                         try:
-                            current, _state = engine.wifi_state()
-                            if current == ssid:
+                            current, _state = engine.wifi_state(self.iface)
+                            if current == ssid and engine._ipv4_ready(self.iface):
                                 return True
                         except Exception:
                             pass
-                        _REAL_SLEEP(2.0)
+                        if self.owner.stop_event.wait(2.0):
+                            return False
                     return False
 
-            result = wifi_run_bringup(bringup_plan, _Ops(self))
+            result = wifi_run_bringup(bringup_plan, _Ops(self, iface))
             self.log.info("[Wi-Fi 自启] %s（步骤：%s）",
                           result.detail, ",".join(result.steps_done) or "无")
             return result
@@ -3457,7 +3651,7 @@ class TrayApp:
             self.log.warning("[Wi-Fi 自启] 异常：%s", type(exc).__name__)
             return None
 
-    def _uu_tier2_restart(self, ops, status) -> bool:
+    def _uu_tier2_restart(self, ops, status, *, direct_ok: Optional[bool] = None) -> bool:
         """UU Tier2 升级清退：Tier1 + GameViewerServer/Healthd 一起清退。
 
         同一恢复事件的升级，不另计一次、不重置冷却；服务
@@ -3482,6 +3676,12 @@ class TrayApp:
                 if not bool(ops.kill(proc.pid)):
                     self.log.warning("[UU Tier2] 清退 %s（PID %d）失败，已中止",
                                      proc.name, proc.pid)
+                    if killed:
+                        self.log.warning("[UU Tier2] 已清退 %d 个进程，尝试拉起原有启动命令", len(killed))
+                        try:
+                            ops.launch(command)
+                        except Exception as exc:  # noqa: BLE001
+                            self.log.warning("[UU Tier2] 回滚拉起失败：%s", type(exc).__name__)
                     return False
                 killed.append(proc.pid)
             if not bool(ops.launch(command)):
@@ -3492,8 +3692,16 @@ class TrayApp:
 
             after = discover(ops)
             names = {p.name for p in after.user_processes}
+            if direct_ok is None:
+                last = getattr(self, "_uu_tier2_last_direct_ok", None)
+                if last is None:
+                    probe = getattr(self, "_last_system_probe", None)
+                    last = bool(probe[0]) if isinstance(probe, tuple) and probe else None
+                verified_direct = True if last is None else bool(last)
+            else:
+                verified_direct = bool(direct_ok)
             ok = uu_confirm_back(names, {p.name for p in status.user_processes},
-                                 True)
+                                 verified_direct)
             self.log.info("[UU Tier2] 清退 %d 个进程，确认回来：%s",
                           len(killed), ok)
             return bool(ok)
@@ -3503,21 +3711,30 @@ class TrayApp:
 
     def _prompt_auto_switch_once(self) -> None:
         """V0.6 首次启动弹一次智能自动确认（只弹一次，拒绝也记下）。"""
-        if not should_prompt_auto_switch(self.config):
+        cfg = self.get_config()
+        if self.stop_event.is_set() or cfg.get("lifeline_enabled", False):
+            return
+        if not should_prompt_auto_switch(cfg):
             return
         answer = self._ui_ask(
             "开启智能自动切换？",
             "检测到你还在「仅监测」模式：有线坏了不会自动切 Wi-Fi。\n"
             "同意后，有线故障时自动开 Wi-Fi 连 SNNU，稳定后切回有线。\n"
             "不同意就保持仅监测，以后可以在设置里再改。")
-        if answer is None:
+        if answer is None or self.stop_event.is_set():
             return
-        new_cfg = apply_auto_switch_consent(self.config, bool(answer))
-        self.update_config(new_cfg)
-        try:
-            save_config(new_cfg)
-        except Exception as exc:  # noqa: BLE001
-            self.log.warning("智能自动确认保存失败：%s", type(exc).__name__)
+        current = self.get_config()
+        if current.get("lifeline_enabled", False) or not should_prompt_auto_switch(current):
+            return
+        updated = apply_auto_switch_consent(current, bool(answer))
+        changes = {k: v for k, v in updated.items() if current.get(k) != v}
+        if changes:
+            self.update_config(changes)
+            try:
+                save_config(self.get_config())
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("智能自动确认保存失败：%s", type(exc).__name__)
+            self._sync_failover_from_config()
         self.log.info("[V0.6] 智能自动确认：%s",
                       "已开启 AUTO" if answer else "保持仅监测")
 
@@ -3582,7 +3799,12 @@ class TrayApp:
         thread = threading.Thread(target=_run, daemon=True,
                                   name="campus-update")
         self._update_thread = thread
-        thread.start()
+        try:
+            thread.start()
+        except Exception as exc:
+            self._update_thread = None
+            self._update_busy.clear()
+            self.log.warning("[更新] 检查线程启动失败：%s", type(exc).__name__)
 
     def _start_update_scheduler(self) -> None:
         """启动不依赖网络工作线程的更新检查调度器。
@@ -3599,6 +3821,11 @@ class TrayApp:
             if self.stop_event.wait(UPDATE_FIRST_CHECK_DELAY_S):
                 return
             while not self.stop_event.is_set():
+                cfg = self.get_config() if hasattr(self, "get_config") else self.config
+                if not bool(cfg.get("update_check_enabled", True)):
+                    if self.stop_event.wait(UPDATE_CHECK_INTERVAL_S):
+                        return
+                    continue
                 self._check_update_async()
                 # 等待本轮完成，避免失败重试和上一轮请求重叠。
                 while self._update_busy.is_set() and not self.stop_event.wait(0.25):
@@ -3672,9 +3899,12 @@ class TrayApp:
         info = getattr(self, "_update_info", None)
         if info is None:
             return False
-        if not is_newer(info.tag, __version__):
+        tag = (getattr(info, "tag", None)
+               or (info.get("tag") if isinstance(info, dict) else None))
+        if not tag or not is_newer(str(tag), __version__):
             return False
-        return info.tag != (self.config.get("update_dismissed_tag") or "")
+        cfg = self.get_config() if hasattr(self, "get_config") else self.config
+        return str(tag) != (cfg.get("update_dismissed_tag") or "")
 
     def _configure_metric_permissions(self):
         def install():
@@ -3849,7 +4079,8 @@ class TrayApp:
         self._lifeline_proxy_state = state
         return state in {"healthy", "inactive", "restored", "temporarily_disabled"}
 
-    def _repair_standby_wifi(self, wifi, *, standby=True, reconnect_wifi=True, force_login=False):
+    def _repair_standby_wifi(self, wifi, *, standby=True, reconnect_wifi=True, force_login=False,
+                             post_guard=None):
         from campus_network import NetworkObserver
         from campus_snnu import BackupLinkResult, SnnuBackupLink
         from tools.netdiag import PowerShellRunner
@@ -3873,6 +4104,8 @@ class TrayApp:
 
         observer = NetworkObserver(PowerShellRunner(timeout=10))
         with direct_session() as session:
+            if post_guard is not None:
+                session.portal_post_guard = post_guard
             if not standby and cfg.get("auto_wifi_radio_enabled") is True:
                 session.hooks["response"].append(self._note_portal_post)
             link = SnnuBackupLink(
@@ -4045,7 +4278,8 @@ class TrayApp:
         if not allowed():
             return None
         target_ssid = (self.get_config().get("ssid") or "SNNU").strip()
-        observer = NetworkObserver(netdiag.PowerShellRunner(timeout=10))
+        runner = netdiag.PowerShellRunner(timeout=10)
+        observer = NetworkObserver(runner)
 
         def current_wifi(observation, expected, report):
             if not getattr(observation, "trusted", False):
@@ -4066,6 +4300,23 @@ class TrayApp:
                     or (egress_index is None and eth is not None
                         and eth.state is HealthState.HEALTHY)):
                 return None
+            if tunnel_egress:
+                if eth is not None and eth.state is HealthState.HEALTHY:
+                    return None
+                from campus_physical_route import PhysicalObserver
+                try:
+                    phys_observer = PhysicalObserver(observer, runner)
+                    phys_observer.physical = {
+                        item.if_index for item in report.adapters
+                        if getattr(item, "virtual", None) is False
+                        and getattr(item, "media", None) in ("wifi", "ethernet")
+                    }
+                    phys_route = phys_observer.route_lookup("8.8.8.8")
+                    phys_idx = getattr(phys_route, "if_index", None)
+                except Exception:
+                    return None
+                if phys_idx != wifi.if_index:
+                    return None
             if engine.wifi_state(wifi.interface)[0] != target_ssid:
                 return None
             return snapshot, wifi
@@ -4140,16 +4391,55 @@ class TrayApp:
                 remaining = seconds_left()
                 if remaining is not None:
                     self.log.info(f"[无线会话恢复] 已完成第二轮绑定验证，剩余 {remaining:.1f} 秒")
-                from campus_hot_standby import safe_remote
-                if not has_confirmed_internet_failure(second) or not safe_remote(self, wifi.source_ip):
+                from campus_hot_standby import _check_safe_remote, _wifi_ipv6_addresses
+                wifi_ipv6 = _wifi_ipv6_addresses(current_report, wifi.if_index)
+                if not has_confirmed_internet_failure(second) or not _check_safe_remote(self, wifi.source_ip, wifi_ipv6):
                     self.log.info("[无线会话恢复] 失败证据不足或远控敏感，保留原会话")
                     return False
                 return True
 
+            def portal_post_guard(_request=None):
+                if not allowed():
+                    return False
+                try:
+                    fresh = self.snapshot_source().observe(time.monotonic())
+                    current_report = netdiag.collect_health(runner)
+                    if current_wifi(fresh, wifi, current_report) is None:
+                        return False
+                    if engine._wifi_source_ip(current_report, wifi.if_index) != wifi.source_ip:
+                        return False
+                    current_adapter = next(
+                        (item for item in current_report.adapters
+                         if item.if_index == wifi.if_index and item.name == wifi.interface),
+                        None)
+                    if (current_adapter is None or current_adapter.media != "wifi"
+                            or current_adapter.virtual is True):
+                        return False
+                    if engine.wifi_state(wifi.interface)[0] != target_ssid:
+                        return False
+                except Exception:
+                    return False
+                from campus_hot_standby import _check_safe_remote, _wifi_ipv6_addresses
+                wifi_ipv6 = _wifi_ipv6_addresses(current_report, wifi.if_index)
+                return bool(_check_safe_remote(self, wifi.source_ip, wifi_ipv6))
+
             def relogin():
                 nonlocal stage
                 stage = "绑定无线重新登录"
-                outcome = self._repair_standby_wifi(wifi, standby=False, reconnect_wifi=False, force_login=True)
+                if not portal_post_guard(None):
+                    from campus_snnu import BackupLinkResult
+                    self.log.info("[无线会话恢复] 重新登录前安全复核未通过，中止 POST")
+                    return BackupLinkResult(error="E_POST_GUARD_BLOCKED",
+                                            detail="重新登录前安全复核未通过")
+                kwargs = dict(standby=False, reconnect_wifi=False, force_login=True)
+                try:
+                    params = inspect.signature(self._repair_standby_wifi).parameters
+                    if "post_guard" in params or any(
+                            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                        kwargs["post_guard"] = portal_post_guard
+                except (TypeError, ValueError):
+                    pass
+                outcome = self._repair_standby_wifi(wifi, **kwargs)
                 repair = getattr(outcome, "repair", None)
                 self.log.info(f"[无线会话恢复] 重新登录返回，认证确认={getattr(repair, 'auth_ok', None)}，"
                               f"公网确认={getattr(repair, 'network_ok', None)}")
@@ -4164,11 +4454,19 @@ class TrayApp:
                     self.log.info("[无线会话恢复] Portal 会话未绑定到当前 Wi-Fi，保留现有会话")
                     return None
                 stage = "校园身份核对"
+                cfg_now = self.get_config()
+                try:
+                    raw_val = cfg_now.get("standby_session_reset_cooldown", 21600)
+                    raw_cooldown = 21600 if isinstance(raw_val, bool) else int(raw_val)
+                except (TypeError, ValueError):
+                    raw_cooldown = 21600
+                reset_interval = max(3600, min(86400, raw_cooldown))
                 return reset_wireless_session(
                     session=session, wifi=wifi, mac=adapter.mac, account=account,
                     journal=data_directory() / "wireless-session-reset.json",
                     primary_ready=failure_still_confirmed,
-                    relogin=relogin, operator=self.get_config().get("yys"),
+                    relogin=relogin, operator=cfg_now.get("yys"),
+                    reset_interval=reset_interval,
                     enabled=allowed(), cancelled=lambda: not allowed(),
                     log=self.log.info)
         except Exception as exc:
@@ -4219,6 +4517,7 @@ class TrayApp:
             self._standby_paths = (verified_paths["ethernet"], verified_paths.get("wifi"),
                                    failed_paths.get("wifi"))
         if on_routes is not None and on_routes(system_ok, verified_paths, failed_paths):
+            self._uu_verified_path = None
             return True
         if system_ok:
             if on_routes is not None and "ethernet" not in verified_paths:
@@ -4704,14 +5003,16 @@ class TrayApp:
             if not requests.get(role) or not requests.get(other):
                 try:
                     observation = self._observe_snapshot(time.monotonic())
-                    snapshot = (getattr(observation, "usable_snapshot", None)
-                                or getattr(observation, "snapshot", None))
-                    for candidate in (role, other):
-                        request = path_request_from_snapshot(
-                            snapshot, candidate,
-                            generation=(controller.network_epoch if controller else 0))
-                        if request is not None:
-                            requests[candidate] = request
+                    snapshot = getattr(observation, "usable_snapshot", None)
+                    if snapshot is None and getattr(observation, "trusted", False):
+                        snapshot = getattr(observation, "snapshot", None)
+                    if snapshot is not None:
+                        for candidate in (role, other):
+                            request = path_request_from_snapshot(
+                                snapshot, candidate,
+                                generation=(controller.network_epoch if controller else 0))
+                            if request is not None:
+                                requests[candidate] = request
                 except Exception as exc:
                     self.log.info("[三层恢复] 活动接口快照暂不可用：%s", type(exc).__name__)
             online = self._verify_lifeline_paths(
@@ -4896,7 +5197,12 @@ class TrayApp:
             finally:
                 self._repair_busy.clear()
                 self._lifeline_busy.clear()
-        threading.Thread(target=run, daemon=True, name="campus-lifeline").start()
+        try:
+            threading.Thread(target=run, daemon=True, name="campus-lifeline").start()
+        except Exception as exc:
+            self._repair_busy.clear()
+            self._lifeline_busy.clear()
+            self.log.warning("[三层恢复] 线程启动失败：%s", type(exc).__name__)
 
     def _on_update_download(self) -> None:
         if self._update_install_busy.is_set():
@@ -4909,67 +5215,139 @@ class TrayApp:
             self.notify("源码运行", "应用内安装适用于 EXE 版本，请先构建或下载正式安装包。")
             return
         self._update_install_busy.set()
-        window = tk.Toplevel(self.root)
-        window.title("下载并安装 " + info.tag)
-        label = ttk.Label(window, text="正在获取校验文件…", padding=18)
-        label.pack()
-        bar = ttk.Progressbar(window, length=340, mode="determinate")
-        bar.pack(padx=18, pady=10)
+        controller = getattr(self, "_qt_controller", None)
+        use_tk = controller is None and self.root is not None
         cancelled = threading.Event()
-        def close():
-            cancelled.set()
-            window.destroy()
-        window.protocol("WM_DELETE_WINDOW", close)
+        qt_dialog = [None]
+        window = None
+        label = None
+        bar = None
+
+        if use_tk:
+            window = tk.Toplevel(self.root)
+            window.title("下载并安装 " + info.tag)
+            label = ttk.Label(window, text="正在获取校验文件…", padding=18)
+            label.pack()
+            bar = ttk.Progressbar(window, length=340, mode="determinate")
+            bar.pack(padx=18, pady=10)
+
+            def close():
+                cancelled.set()
+                window.destroy()
+
+            window.protocol("WM_DELETE_WINDOW", close)
+        else:
+            def _open_qt_dialog():
+                try:
+                    from PySide6 import QtWidgets
+                    app_inst = QtWidgets.QApplication.instance()
+                    if app_inst is None:
+                        self.notify("正在下载更新", "正在下载 " + info.tag)
+                        return
+                    parent = getattr(controller, "window", None) if controller is not None else None
+                    dlg = QtWidgets.QProgressDialog("正在获取校验文件…", "取消", 0, 100, parent)
+                    dlg.setWindowTitle("下载并安装 " + info.tag)
+                    dlg.setMinimumDuration(0)
+                    dlg.setValue(0)
+                    dlg.canceled.connect(cancelled.set)
+                    dlg.show()
+                    qt_dialog[0] = dlg
+                except Exception:
+                    self.notify("正在下载更新", "正在下载 " + info.tag)
+
+            self._ui_post(_open_qt_dialog)
+
+        def _close_progress():
+            if use_tk and window is not None:
+                try:
+                    if window.winfo_exists():
+                        window.destroy()
+                except Exception:
+                    pass
+            else:
+                dlg = qt_dialog[0]
+                qt_dialog[0] = None
+                if dlg is not None:
+                    try:
+                        dlg.close()
+                    except Exception:
+                        pass
 
         def progress(received, total):
             if cancelled.is_set() or self.stop_event.is_set():
                 raise RuntimeError("下载已取消")
-            def render():
-                if window.winfo_exists():
-                    label.config(text="已下载 %.1f MB，完成后自动重启助手" % (received / 1048576))
-                    bar.config(value=(received * 100 / total if total else 0))
-            self._ui_post(render)
+            pct = int(received * 100 / total) if total else 0
+            text = "已下载 %.1f MB，完成后自动重启助手" % (received / 1048576)
+            if use_tk:
+                def render_tk():
+                    if window is not None and window.winfo_exists():
+                        label.config(text=text)
+                        bar.config(value=(received * 100 / total if total else 0))
+                self._ui_post(render_tk)
+            else:
+                def render_qt():
+                    dlg = qt_dialog[0]
+                    if dlg is not None:
+                        try:
+                            dlg.setLabelText(text)
+                            dlg.setValue(pct)
+                        except Exception:
+                            pass
+                self._ui_post(render_qt)
 
         def download():
             try:
                 import requests
                 from campus_update import download_installer, download_update
-                from campus_update_install import launch_installer, launch_setup
+                from campus_update_install import (
+                    _read_sidecar_sha256, launch_installer, launch_setup,
+                )
                 directory = data_directory() / "updates" / info.tag
+                installed = _is_installed_app(Path(sys.executable))
+                downloader = download_installer if installed else download_update
                 with requests.Session() as session:
                     try:
-                        installed = Path(sys.executable).parent.name.lower() == "campusreconnect"
-                        downloader = download_installer if installed else download_update
                         staged = downloader(session, info, directory, progress)
                     except (OSError, ValueError, requests.RequestException):
                         if cancelled.is_set() or self.stop_event.is_set():
                             return
                         with direct_session() as fallback:
-                            installed = Path(sys.executable).parent.name.lower() == "campusreconnect"
-                            downloader = download_installer if installed else download_update
                             staged = downloader(fallback, info, directory, progress)
                 if cancelled.is_set() or self.stop_event.is_set():
                     return
+                expected_sha256 = _read_sidecar_sha256(Path(staged))
                 if self._repair_busy.is_set() or self._lifeline_busy.is_set():
                     raise RuntimeError("网络恢复正在执行，请在恢复完成后再次安装更新")
                 if not save_config(self.get_config()):
                     raise OSError("更新前保存配置失败")
-                if Path(sys.executable).parent.name.lower() == "campusreconnect":
-                    launch_setup(staged)
+                if installed:
+                    launch_setup(staged, expected_sha256=expected_sha256)
                 else:
-                    launch_installer(staged, Path(sys.executable), info.tag, directory)
+                    launch_installer(staged, Path(sys.executable), info.tag, directory,
+                                     expected_sha256=expected_sha256)
                 self._ui_post(self.on_quit)
             except Exception as exc:
+                if cancelled.is_set() or self.stop_event.is_set():
+                    return
                 message = str(exc)
                 self.log.warning("[更新] 安装未完成：%s", message)
-                controller = getattr(self, "_qt_controller", None)
-                if controller is not None:
-                    self._ui_post(lambda: controller._error("更新未完成", message))
-                else:
+                ctrl = getattr(self, "_qt_controller", None)
+                if ctrl is not None:
+                    self._ui_post(lambda: ctrl._error("更新未完成", message))
+                elif self.root is not None:
                     self._ui_post(lambda: messagebox.showerror("更新未完成", message))
+                else:
+                    self.notify("更新未完成", message)
             finally:
+                self._ui_post(_close_progress)
                 self._update_install_busy.clear()
-        threading.Thread(target=download, daemon=True, name="campus-download").start()
+
+        try:
+            threading.Thread(target=download, daemon=True, name="campus-download").start()
+        except Exception as exc:
+            self._ui_post(_close_progress)
+            self._update_install_busy.clear()
+            self.log.warning("[更新] 下载线程启动失败：%s", type(exc).__name__)
 
     def _on_update_dismiss(self) -> None:
         """横幅“以后再说”：记下该版本，本次运行及以后启动都不再显示横幅。"""
@@ -5176,10 +5554,17 @@ class TrayApp:
         if bridge is None:
             self.failover = self._build_failover_bridge()
             return
+        exec_sig = self._executor_config_signature(cfg)
+        if exec_sig != getattr(self, "_failover_executor_cfg", None):
+            invalidate = getattr(bridge, "invalidate_executor", None)
+            if callable(invalidate):
+                invalidate()
+            self._failover_executor_cfg = exec_sig
         bridge.set_mode(cfg.get("failover_mode", "MONITOR"))
         bridge.set_lock_target(cfg.get("failover_lock"))
         bridge.set_clash_keep(bool(cfg.get("clash_keep", True)))
-        bridge.set_authorized(bool(cfg.get("auto_switch_authorized", False)))
+        bridge.set_authorized(bool(cfg.get("auto_switch_authorized", False))
+                              and not bool(cfg.get("lifeline_enabled", False)))
         bridge.set_remote_guard(getattr(self, "remote", None),
                                 bool(cfg.get("remote_defer_failback", True)))
 
@@ -5762,17 +6147,23 @@ class TrayApp:
         recover = page("恢复")
         v_lifeline = tk.BooleanVar(value=bool(self.config.get("lifeline_enabled", False)))
         v_reboot = tk.BooleanVar(value=bool(self.config.get("lifeline_reboot_enabled", False)))
-        v_session_reset = tk.BooleanVar(value=bool(self.config.get("standby_session_reset_enabled", False)))
+        v_session_reset = tk.BooleanVar(value=bool(self.config.get("standby_session_reset_enabled", True)))
         def save_lifeline():
-            if v_reboot.get() and not self.config.get("lifeline_reboot_enabled", False):
+            if v_reboot.get() and not self.get_config().get("lifeline_reboot_enabled", False):
                 if not messagebox.askyesno("启用强制重启恢复", "连续故障15分钟后，电脑将在60秒倒计时后强制重启。\n未保存文件可能丢失，每6小时最多一次。是否启用？", parent=win):
                     v_reboot.set(False)
                     return
-            cfg = self.get_config()
-            cfg.update(lifeline_enabled=v_lifeline.get(), lifeline_reboot_enabled=v_reboot.get(),
-                       standby_session_reset_enabled=v_session_reset.get())
-            if save_config(cfg):
-                self.update_config(cfg)
+            changes = {
+                "lifeline_enabled": bool(v_lifeline.get()),
+                "lifeline_reboot_enabled": bool(v_reboot.get()),
+                "standby_session_reset_enabled": bool(v_session_reset.get()),
+            }
+            candidate = self.get_config()
+            candidate.update(changes)
+            if save_config(candidate):
+                self.update_config(changes)
+                self._lifeline_next = 0.0
+                self._sync_failover_from_config()
             else:
                 messagebox.showerror("保存失败", "三层恢复设置未保存", parent=win)
         ttk.Checkbutton(recover, text="启用三层恢复（UU唤起、代理恢复、电脑重启）",
@@ -6036,19 +6427,22 @@ class TrayApp:
         threading.Thread(target=self.icon.run, daemon=True).start()
         self._ensure_worker()
         self._start_update_scheduler()
-        threading.Timer(5.0, self._prompt_auto_switch_once).start()
+        self._auto_switch_timer = threading.Timer(5.0, self._prompt_auto_switch_once)
+        self._auto_switch_timer.daemon = True
+        self._auto_switch_timer.start()
         self._startup_timer = threading.Timer(2.0, self._startup_notify)
         self._startup_timer.daemon = True
         self._startup_timer.start()
 
     def _cancel_startup_timer(self):
-        timer = self._startup_timer
-        self._startup_timer = None
-        if timer is not None:
-            try:
-                timer.cancel()
-            except Exception:
-                pass
+        for attr in ("_startup_timer", "_auto_switch_timer"):
+            timer = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
 
     def _startup_notify(self):
         if self.stop_event.is_set():

@@ -172,13 +172,23 @@ def assert_operation_allowed(operation: str) -> None:
             % ("/".join(ALLOWED_OPERATIONS), name or "(空)"))
 
 
+_FORBIDDEN_WRITE_CHARS = (";", "|", "&", "`", "\r", "\n")
+_ALLOWED_PS_BOOL_TOKENS = frozenset({
+    "-confirm:$false", "-confirm:$true", "-whatif:$false", "-whatif:$true",
+})
+_VALID_ADDRESS_FAMILIES = ("IPv4", "IPv6")
+
+
 def assert_write_allowed(script: str) -> None:
     """写入命令自检：仅允许 ``Set-NetIPInterface`` 的受限参数子集（fail-closed）。
 
     与 P0 ``netdiag.assert_read_only`` 互补：只读管道**拒绝一切写命令**，
     本函数则**只放行**这一条受限写命令，杜绝"顺手"引入禁用网卡/删除路由等操作。
     """
-    text = (script or "").strip()
+    raw = script or ""
+    if any(ch in raw for ch in _FORBIDDEN_WRITE_CHARS):
+        raise ValueError("写入命令包含非法控制字符：%r" % (raw,))
+    text = raw.strip()
     if not text:
         raise ValueError("空写入命令不允许执行")
     parts = text.split()
@@ -186,6 +196,8 @@ def assert_write_allowed(script: str) -> None:
         raise ValueError("写入命令不在白名单（仅允许 %s）：%r"
                          % (_WRITE_LEAD, parts[0]))
     for token in parts[1:]:
+        if "$" in token and token.casefold() not in _ALLOWED_PS_BOOL_TOKENS:
+            raise ValueError("写入命令包含未授权变量/表达式 %r：%r" % (token, text))
         if token.startswith("-"):
             name = token.split(":", 1)[0]      # ``-Confirm:$false`` → ``-Confirm``
             if name not in ALLOWED_SET_PARAMETERS:
@@ -686,8 +698,13 @@ class RouteGuard:
         record.before = before
         changes = self._plan_changes(target, before)
         record.changes = changes
+        missing_snapshot = any(
+            before.metric_state(c["if_index"]) is None
+            or (c["old"] is None and c["old_automatic"] != "Enabled")
+            for c in changes
+        )
         reversible = getattr(self.ops, "reversible", None)
-        if changes and reversible and not reversible(changes):
+        if changes and (missing_snapshot or (reversible and not reversible(changes))):
             return self._refuse(record, RouteGuardError.SNAPSHOT_FAILED,
                                 "缺少可还原的网络优先级快照，未切换")
         if not changes:
@@ -727,8 +744,8 @@ class RouteGuard:
             ok = self._write(change)
             if not ok:
                 self._write_blocked = True
-                # A task can time out after the OS has already written the value.
-                rollback_ok = self._restore(applied + [change] if reversible else applied)
+                # A task or subprocess can time out after the OS has already written the value.
+                rollback_ok = self._restore(applied + [change])
                 record.rolled_back = rollback_ok
                 record.status = (RouteStatus.ROLLED_BACK if rollback_ok
                                  else RouteStatus.RECOVERY_REQUIRED)
@@ -913,12 +930,16 @@ class RouteGuard:
             old = change.get("old")
             old_auto = change.get("old_automatic")
             try:
-                if old_auto == "Enabled" or old is None:
+                if old_auto == "Enabled":
                     if not self.ops.restore_automatic(if_index, family):
                         ok = False
-                else:
+                elif old is not None:
                     if not self.ops.set_metric(if_index, family, int(old)):
                         ok = False
+                else:
+                    self._note("缺少原始 Metric 快照，无法安全恢复（ifIndex=%s %s）"
+                               % (if_index, family))
+                    ok = False
             except Exception as exc:
                 self._note("恢复 Metric 异常：%s" % type(exc).__name__)
                 ok = False
@@ -1078,17 +1099,22 @@ class WindowsMetricWriter:
         return int(rc) == 0
 
     def set_metric(self, if_index: int, family: str, metric: int) -> bool:
+        if type(family) is not str or family not in _VALID_ADDRESS_FAMILIES:
+            return False
         if (self.allowed_if_indices is not None
                 and int(if_index) not in self.allowed_if_indices):
             return False
         return self._execute(self.SET_METRIC.format(
-            if_index=int(if_index), family=str(family), metric=int(metric)))
+            if_index=int(if_index), family=family, metric=int(metric)))
+
     def restore_automatic(self, if_index: int, family: str) -> bool:
+        if type(family) is not str or family not in _VALID_ADDRESS_FAMILIES:
+            return False
         if (self.allowed_if_indices is not None
                 and int(if_index) not in self.allowed_if_indices):
             return False
         return self._execute(self.RESTORE_AUTOMATIC.format(
-            if_index=int(if_index), family=str(family)))
+            if_index=int(if_index), family=family))
 
 def _default_write_runner(script: str, timeout: float) -> Tuple[int, str, str]:
     """默认写入执行器（Windows only；``powershell -Command``）。"""
@@ -1118,8 +1144,11 @@ def build_windows_route_ops(observer: Any, runner: Any,
     writer = writer or WindowsMetricWriter(allowed_if_indices=allowed_if_indices)
 
     def _read_metrics() -> Dict[int, MetricState]:
-        rc, out, _err = runner.run("ip_interfaces",
-                                   netdiag.COMMANDS["ip_interfaces"])
+        rc, out, err = runner.run("ip_interfaces",
+                                  netdiag.COMMANDS["ip_interfaces"])
+        if int(rc) != 0:
+            raise RuntimeError("读取接口 Metric 失败（rc=%s）：%s"
+                               % (rc, (err or "").strip()))
         rows = netdiag.parse_ip_interfaces(out)
         metrics: Dict[int, MetricState] = {}
         for row in rows:
@@ -1136,6 +1165,8 @@ def build_windows_route_ops(observer: Any, runner: Any,
             elif family == "IPv6":
                 state.ipv6_metric = row.get("interface_metric")
                 state.ipv6_automatic = row.get("automatic_metric")
+        if not metrics:
+            raise RuntimeError("接口 Metric 输出为空或无法解析")
         return metrics
 
     def _read_routes() -> List[Dict[str, Any]]:

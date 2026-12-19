@@ -443,7 +443,7 @@ _STATE_KEYS = frozenset({"state", "状态"})
 CONNECTED_STATES = frozenset({"connected", "已连接"})
 
 #: 视为“未连接”的状态文本（用于明确区分，不做无根据推断）。
-DISCONNECTED_STATES = frozenset({"disconnected", "已断开", "未连接"})
+DISCONNECTED_STATES = frozenset({"disconnected", "已断开", "已断开连接", "未连接"})
 
 
 @dataclass(frozen=True)
@@ -565,7 +565,7 @@ _IPV4_KEY_HINTS = ("ipv4", "ip 地址", "ip address")
 
 #: ipconfig 适配器**标题行**：英文 `... adapter <名>:` / 中文 `...适配器 <名>:`。
 #: 真实 ipconfig 会在标题行与属性行之间插入空行，故不能用空行分块（F75-09）。
-_ADAPTER_HEADER = re.compile(r"^\s*.*(?:adapter|适配器).*:\s*$", re.IGNORECASE)
+_ADAPTER_HEADER = re.compile(r"^\s*.*?(?:adapter|适配器)\s*(.+?)\s*:\s*$", re.IGNORECASE)
 
 
 def _valid_ipv4(addr: str) -> bool:
@@ -592,8 +592,9 @@ def parse_ipconfig_ipv4(text: str, interface: Optional[str] = None) -> bool:
     for line in (text or "").splitlines():
         if not line.strip():
             continue
-        if _ADAPTER_HEADER.match(line):
-            current = line.strip()
+        match = _ADAPTER_HEADER.match(line)
+        if match:
+            current = match.group(1).strip().casefold()
             continue
         low = line.lower()
         if not any(hint in low for hint in _IPV4_KEY_HINTS):
@@ -601,7 +602,7 @@ def parse_ipconfig_ipv4(text: str, interface: Optional[str] = None) -> bool:
         _, _, value = line.partition(":")
         if not _valid_ipv4(value):
             continue
-        if want is None or want in current.casefold():
+        if want is None or current == want:
             return True
     return False
 

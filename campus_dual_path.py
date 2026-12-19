@@ -214,11 +214,33 @@ class VerifiedActionGate(NetworkOpScheduler):
         self._log = log
         #: 路径 → (记录时刻, PathVerificationResult)：**完整**验证证据的唯一台账。
         self._verified: Dict[str, Tuple[float, Any]] = {}
+        #: 路径 → (network_epoch, if_index, source_ip)：用于校验验证证据未串网。
+        self._verified_meta: Dict[str, Tuple[Optional[int], Optional[int], str]] = {}
+        self._network_epoch: Optional[int] = None
+        self._role_epochs: Dict[str, int] = {}
+        self._role_identities: Dict[str, Tuple[Optional[int], str]] = {}
         #: 被前置门拦下的 ``(请求, 理由)``，供展示与审计（与既有 ``rejected`` 并存）。
         self.gate_blocked: List[Tuple[Any, str]] = []
 
+    def update_network(self, *, network_epoch: Optional[int] = None,
+                       identities: Optional[Dict[str, Tuple[Optional[int], str]]] = None,
+                       role_epochs: Optional[Dict[str, int]] = None) -> None:
+        """同步当前网络世代与各路径接口身份，供前置门核对证据是否过期。"""
+        if network_epoch is not None:
+            self._network_epoch = int(network_epoch)
+        if identities is not None:
+            self._role_identities = {
+                role: (if_idx if isinstance(if_idx, int) else None, str(ip or ""))
+                for role, (if_idx, ip) in identities.items()
+            }
+        if role_epochs is not None:
+            self._role_epochs = {role: int(ep) for role, ep in role_epochs.items()}
+
     # ---- 证据台账 ---- #
-    def note_verification(self, result: Any, now: Optional[float] = None
+    def note_verification(self, result: Any, now: Optional[float] = None, *,
+                          network_epoch: Optional[int] = None,
+                          if_index: Optional[int] = None,
+                          source_ip: Optional[str] = None
                           ) -> Optional[str]:
         """登记一次**完整**接口受限验证的结果；返回登记的路径（未识别则 ``None``）。
 
@@ -229,7 +251,13 @@ class VerifiedActionGate(NetworkOpScheduler):
         if role not in (PATH_ETHERNET, PATH_WIFI):
             return None
         at = self._clock() if now is None else float(now)
+        rec_if = if_index if if_index is not None else getattr(result, "interface_index", None)
+        rec_if = rec_if if isinstance(rec_if, int) else None
+        rec_ip = str(source_ip if source_ip is not None else (getattr(result, "source_ip", "") or ""))
+        rec_epoch = (self._role_epochs.get(role, self._network_epoch)
+                     if network_epoch is None else int(network_epoch))
         self._verified[role] = (at, result)
+        self._verified_meta[role] = (rec_epoch, rec_if, rec_ip)
         return role
 
     def evidence(self, role: str) -> Optional[Tuple[float, Any]]:
@@ -238,6 +266,42 @@ class VerifiedActionGate(NetworkOpScheduler):
 
     def forget(self, role: str) -> None:
         self._verified.pop(role, None)
+        self._verified_meta.pop(role, None)
+
+    def _identity_mismatch(self, role: str, label: str,
+                           request: Any = None) -> Optional[str]:
+        meta = self._verified_meta.get(role)
+        if meta is None:
+            return None
+        rec_epoch, rec_if, rec_ip = meta
+        expected_epoch = self._role_epochs.get(role, self._network_epoch)
+        if expected_epoch is not None and rec_epoch is not None and rec_epoch != expected_epoch:
+            return ("目标路径 %s 的验证世代已过期（%s != %s）：先重新验证再切换"
+                    % (label, rec_epoch, expected_epoch))
+        current_id = self._role_identities.get(role)
+        if current_id is not None:
+            cur_if, cur_ip = current_id
+            if rec_if is not None and cur_if is not None and rec_if != cur_if:
+                return ("目标路径 %s 的网卡已变化（ifIndex %s != %s）：先重新验证再切换"
+                        % (label, rec_if, cur_if))
+            if rec_ip and cur_ip and rec_ip != cur_ip:
+                return ("目标路径 %s 的源地址已变化（%s != %s）：先重新验证再切换"
+                        % (label, rec_ip, cur_ip))
+        payload = getattr(request, "payload", None) if request is not None else None
+        if isinstance(payload, dict):
+            req_epoch = payload.get("network_epoch")
+            if req_epoch is not None and rec_epoch is not None and rec_epoch != req_epoch:
+                return ("目标路径 %s 的验证世代已过期（%s != %s）：先重新验证再切换"
+                        % (label, rec_epoch, req_epoch))
+            req_if = payload.get("if_index")
+            if req_if is not None and rec_if is not None and rec_if != req_if:
+                return ("目标路径 %s 的网卡已变化（ifIndex %s != %s）：先重新验证再切换"
+                        % (label, rec_if, req_if))
+            req_ip = payload.get("source_ip")
+            if req_ip and rec_ip and rec_ip != req_ip:
+                return ("目标路径 %s 的源地址已变化（%s != %s）：先重新验证再切换"
+                        % (label, rec_ip, req_ip))
+        return None
 
     def verified_for(self, role: str, now: Optional[float] = None) -> Optional[Any]:
         """返回该路径**新鲜的**验证结果（无记录 / 已过期 ⇒ ``None``）。"""
@@ -262,6 +326,8 @@ class VerifiedActionGate(NetworkOpScheduler):
         at, result = record
         moment = self._clock() if now is None else float(now)
         if moment - at > self.max_age:
+            return True
+        if self._identity_mismatch(role, PATH_LABEL.get(role, role)) is not None:
             return True
         return not bool(getattr(result, "allows_recovery", False))
 
@@ -289,7 +355,7 @@ class VerifiedActionGate(NetworkOpScheduler):
         if not bool(getattr(result, "allows_recovery", False)):
             return ("目标路径 %s 验证未通过（%s）：不执行路由变更"
                     % (label, getattr(result, "reason", "") or "未验证"))
-        return None
+        return self._identity_mismatch(role, label, request)
 
     def submit(self, request: Any) -> OpOutcome:
         """先过验证前置门；放行则完全交给父类（单一副作用门）语义。"""
@@ -299,6 +365,8 @@ class VerifiedActionGate(NetworkOpScheduler):
         # 本轮的动作名额被这次"计划但未执行"占用（互斥串行语义不变）。
         self.plan.append(request)
         self.gate_blocked.append((request, reason))
+        if len(self.gate_blocked) > 200:
+            del self.gate_blocked[:-200]
         self.rejected.append((request, reason))
         if self._log is not None:
             self._log("验证前置门拦下 %s：%s" % (request.kind.value, reason))
@@ -485,6 +553,7 @@ class DualPathRecoveryController:
         #: 托盘会从「监测线程」与「验证线程」两处调用 ⇒ 用锁保护纯逻辑状态。
         self._lock = threading.RLock()
         self.network_epoch = 0
+        self._role_epochs: Dict[str, int] = {}
         self.active_path: Optional[str] = None
         self.standby_path: Optional[str] = None
         self._signature: Optional[Tuple[Any, ...]] = None
@@ -626,7 +695,10 @@ class DualPathRecoveryController:
                     at=moment, network_epoch=self.network_epoch,
                     active_path=self.active_path, standby_path=self.standby_path,
                     trusted=False, notes=("网络已变化，丢弃旧的验证结果",)))
-            role = self.gate.note_verification(verification, now=moment)
+            role_key = str(getattr(verification, "role", "") or "")
+            role = self.gate.note_verification(
+                verification, now=moment,
+                network_epoch=self._role_epochs.get(role_key, self.network_epoch))
             if role is not None:
                 self._pending.pop(role, None)
             self.verifications += 1
@@ -678,28 +750,60 @@ class DualPathRecoveryController:
             standby = PATH_WIFI
         elif active == PATH_WIFI:
             standby = PATH_ETHERNET
-        signature = (
-            _if_index(snapshot, PATH_ETHERNET),
-            str(getattr(getattr(snapshot, "ethernet", None), "source_ip", "") or ""),
-            _if_index(snapshot, PATH_WIFI),
-            str(getattr(getattr(snapshot, "wifi", None), "source_ip", "") or ""),
-            _egress_if_index(snapshot), active)
+        eth_id = (_if_index(snapshot, PATH_ETHERNET),
+                  str(getattr(getattr(snapshot, "ethernet", None), "source_ip", "") or ""))
+        wifi_id = (_if_index(snapshot, PATH_WIFI),
+                   str(getattr(getattr(snapshot, "wifi", None), "source_ip", "") or ""))
+        egress_if = _egress_if_index(snapshot)
+        prev_sig = self._signature
+        signature = (eth_id[0], eth_id[1], wifi_id[0], wifi_id[1], egress_if, active)
         before = self._axis_states.get(PATH_WIFI)
         current = _axis_state(snapshot, PATH_WIFI)
         wifi_online_changed = (active == PATH_WIFI and (
             (before is HealthState.HEALTHY and current in WIFI_ONLINE_FAILURE_STATES)
             or (current is HealthState.HEALTHY and before in WIFI_ONLINE_FAILURE_STATES)))
+        before_eth = self._axis_states.get(PATH_ETHERNET)
+        current_eth = _axis_state(snapshot, PATH_ETHERNET)
+        eth_online_changed = (active == PATH_ETHERNET and (
+            (before_eth is HealthState.HEALTHY and current_eth in WIFI_ONLINE_FAILURE_STATES)
+            or (current_eth is HealthState.HEALTHY and before_eth in WIFI_ONLINE_FAILURE_STATES)))
+        invalidated_roles = set()
+        if prev_sig is not None:
+            prev_eth_id = (prev_sig[0], prev_sig[1])
+            prev_wifi_id = (prev_sig[2], prev_sig[3])
+            prev_egress = prev_sig[4]
+            if prev_egress != egress_if:
+                invalidated_roles.update((PATH_ETHERNET, PATH_WIFI))
+            else:
+                if prev_eth_id != eth_id:
+                    invalidated_roles.add(PATH_ETHERNET)
+                if prev_wifi_id != wifi_id:
+                    invalidated_roles.add(PATH_WIFI)
         if wifi_online_changed:
-            self.gate.forget(PATH_WIFI)
-            self._attempted.pop(PATH_WIFI, None)
-        if signature != self._signature or wifi_online_changed:
+            invalidated_roles.add(PATH_WIFI)
+        if eth_online_changed:
+            invalidated_roles.add(PATH_ETHERNET)
+        for role in invalidated_roles:
+            self.gate.forget(role)
+            self._attempted.pop(role, None)
+        if signature != self._signature or wifi_online_changed or eth_online_changed:
             self._signature = signature
             self.network_epoch += 1
             if self.network_epoch > 1:
                 notes.append("网络世代 +1（epoch=%d）：接口、出口或校园网会话发生变化"
                              % self.network_epoch)
+        if prev_sig is None:
+            self._role_epochs = {PATH_ETHERNET: self.network_epoch,
+                                 PATH_WIFI: self.network_epoch}
+        else:
+            for role in invalidated_roles:
+                self._role_epochs[role] = self.network_epoch
         self.active_path = active
         self.standby_path = standby
+        self.gate.update_network(
+            network_epoch=self.network_epoch,
+            identities={PATH_ETHERNET: eth_id, PATH_WIFI: wifi_id},
+            role_epochs=self._role_epochs)
         self.coordinator.update_network(network_epoch=self.network_epoch,
                                         active_path=active, standby_path=standby)
 

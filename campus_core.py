@@ -44,7 +44,7 @@ __all__ = [
     "ONLINE_MARKER", "MAX_BODY_BYTES", "PROBE_EXACT", "PROBE_HTML_TITLE",
     "LoginOutcome", "StatusPageResult", "ProbeSpec", "RepairOptions",
     "RepairAdapters",
-    "normalize_account", "parse_status_page", "extract_error_hint",
+    "normalize_account", "format_login_account", "parse_status_page", "extract_error_hint",
     "probe_matches", "classify_network", "resolve_url",
     "check_redirect_target", "repair_service",
 ]
@@ -832,6 +832,14 @@ def normalize_account(value: Any) -> str:
     return _ACCOUNT_SUFFIX_RE.sub("", text)
 
 
+def format_login_account(account: str, account_format: str, operator: str) -> str:
+    """生成提交给 Portal 的账号字段，避免 ``isp`` 模式重复拼接 ``@运营商``。"""
+    if account_format == "isp" and operator:
+        base = normalize_account(account)
+        return "%s@%s" % (base, operator) if base else account
+    return account
+
+
 class LoginOutcome(tuple):
     """登录结果：可解包为 ``(ok, detail)``，同时携带结构化状态（F06/F14）。
 
@@ -887,10 +895,6 @@ def parse_status_page(body: str, expected_account: Optional[str] = None) -> Stat
     - 无标记 ⇒ 需要认证（``AUTH_REQUIRED``）。
     """
     text = body or ""
-    low = text.lower()
-    if any(h.lower() in low for h in CAPTCHA_HINTS):
-        return StatusPageResult(PortalStatus.NEEDS_USER, error_code=E_AUTH_CAPTCHA,
-                                detail="Portal 要求验证码，需要人工处理")
     marker = ONLINE_MARKER in text
     match = _STATUS_ACCOUNT_RE.search(text)
     account = ""
@@ -914,6 +918,10 @@ def parse_status_page(body: str, expected_account: Optional[str] = None) -> Stat
         return StatusPageResult(PortalStatus.NEEDS_USER, marker_found=True,
                                 error_code=E_PORTAL_STRUCTURE_UNKNOWN,
                                 detail="出现登录标记但无法解析账号字段（疑似改版）")
+    low = text.lower()
+    if any(h.lower() in low for h in CAPTCHA_HINTS):
+        return StatusPageResult(PortalStatus.NEEDS_USER, error_code=E_AUTH_CAPTCHA,
+                                detail="Portal 要求验证码，需要人工处理")
     return StatusPageResult(PortalStatus.AUTH_REQUIRED, marker_found=False,
                             detail="状态页未显示登录账号，判定需要认证")
 
@@ -1012,17 +1020,24 @@ def check_redirect_target(location: str, base: str,
     try:
         parsed = urlsplit(target)
         base_parsed = urlsplit(base)
+        target_port = parsed.port if parsed.port is not None else (
+            80 if parsed.scheme.lower() == "http" else 443 if parsed.scheme.lower() == "https" else None)
+        base_port = base_parsed.port if base_parsed.port is not None else (
+            80 if base_parsed.scheme.lower() == "http" else 443 if base_parsed.scheme.lower() == "https" else None)
     except ValueError:
         return False, None, "重定向 URL 无法解析"
-    if parsed.scheme not in ("http", "https"):
+    if parsed.scheme.lower() not in ("http", "https"):
         return False, None, "重定向 scheme 不被允许：%s" % (parsed.scheme or "?")
+    if parsed.scheme.lower() != base_parsed.scheme.lower():
+        return False, None, "重定向跨 scheme（%s）不被允许" % (parsed.scheme or "?")
     if parsed.hostname != base_parsed.hostname:
         return False, None, "重定向跨 host（%s）不被允许" % (parsed.hostname or "?")
-    if parsed.port != base_parsed.port:
-        return False, None, "重定向跨 port（%s）不被允许" % (parsed.port,)
+    if target_port != base_port:
+        return False, None, "重定向跨 port（%s）不被允许" % (target_port,)
     if allowed_paths:
         path = parsed.path or "/"
-        if not any(path == p or path.endswith(p) for p in allowed_paths):
+        if not any(path == p or (not p.startswith("/") and path.endswith("/" + p))
+                   for p in allowed_paths):
             return False, None, "重定向路径 %s 不在允许范围" % path
     return True, target, ""
 
@@ -1065,7 +1080,10 @@ class RepairOptions:
             operator=raw_op,
             account_format=mapping.get("account_format", "plain")
             if isinstance(mapping.get("account_format"), str) else "plain",
-            port=mapping.get("port") if isinstance(mapping.get("port"), int) else None,
+            port=(mapping.get("port")
+                  if isinstance(mapping.get("port"), int)
+                  and not isinstance(mapping.get("port"), bool)
+                  else None),
             reconnect_wifi=bool(mapping.get("reconnect_wifi", False)),
             browser_fallback=bool(mapping.get("browser_fallback", True)),
             force=bool(mapping.get("force", False)),
@@ -1244,11 +1262,9 @@ def repair_service(session: Any, options: RepairOptions, clock: Callable[[], flo
                        detail="尚未保存校园网凭据（请先运行 configure）")
 
     account, password = creds
-    # isp 格式：运营商为空时**不**拼接尾部 "@"（F20）。
-    if options.account_format == "isp" and options.operator:
-        account_to_send = "%s@%s" % (account, options.operator)
-    else:
-        account_to_send = account
+    # isp 格式：运营商为空时不拼接尾部 "@"（F20），且避免重复拼接 @运营商。
+    account_to_send = format_login_account(
+        account, options.account_format, options.operator)
 
     # A timeout inside the login adapter may happen after POST.
     no_login_sent = False

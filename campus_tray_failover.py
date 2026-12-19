@@ -411,7 +411,15 @@ class TrayFailoverBridge:
     @property
     def executor_attached(self) -> bool:
         """单一副作用门当前是否已接入真实执行器（未接入=动作仅计划不执行）。"""
-        return self.manager.scheduler.executor is not None
+        executor = self.manager.scheduler.executor
+        return executor is not None and not isinstance(executor, RefusingExecutor)
+
+    def invalidate_executor(self) -> None:
+        """清除已缓存的真实执行器与分级包装器，并摘除当前挂载的旧实例。"""
+        self._executor = None
+        self._graded = None
+        if not isinstance(self.manager.scheduler.executor, RefusingExecutor):
+            self.manager.scheduler.executor = None
 
     def set_snapshot_trust(self, trusted: bool, reason: str = "", *,
                            mode: Optional[str] = None,

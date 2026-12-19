@@ -37,13 +37,40 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements-lock.txt
 
+      - name: Verify release tag matches version
+        shell: bash
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'EOF'
+          import os
+          import re
+          import sys
+
+          sys.path.insert(0, ".")
+          from campus_core import __version__
+
+          ref = os.environ.get("GITHUB_REF", "")
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref_type != "tag" or not ref.startswith("refs/tags/"):
+              sys.exit(f"Refusing non-tag release ref: {ref_type}={ref_name!r} ({ref!r})")
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", ref_name):
+              sys.exit(f"Invalid release tag format: {ref_name!r}")
+          expected = f"v{__version__}"
+          if ref_name != expected:
+              sys.exit(f"Tag {ref_name!r} does not match campus_core.__version__ {expected!r}")
+          EOF
+
       - name: Install Inno Setup
         shell: powershell
         run: choco install innosetup --no-progress --yes
 
       # 发布前跑完整校验（测试 + ruff），再构建。
       - name: Build release artifacts
-        run: python tools/build_release.py
+        run: python tools/build_release.py --require-installer
 
       - name: Publish GitHub release
         shell: bash
@@ -51,19 +78,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" \
-              dist/CampusReconnect.exe \
-              dist/CampusReconnect.exe.sha256 \
-              dist/CampusReconnectSetup.exe \
-              dist/CampusReconnectSetup.exe.sha256 \
-              dist/build_info.json --clobber
-          else
-            gh release create "${GITHUB_REF_NAME}" \
-              --title "${GITHUB_REF_NAME}" \
-              --notes "自动化受控构建；版本与源码 commit 见 build_info.json。" \
-              dist/CampusReconnect.exe \
-              dist/CampusReconnect.exe.sha256 \
-              dist/CampusReconnectSetup.exe \
-              dist/CampusReconnectSetup.exe.sha256 \
-              dist/build_info.json
+            echo "Release ${GITHUB_REF_NAME} already exists; refusing to overwrite published artifacts." >&2
+            exit 1
           fi
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "${GITHUB_REF_NAME}" \
+            --notes "自动化受控构建；版本与源码 commit 见 build_info.json。" \
+            dist/CampusReconnect.exe \
+            dist/CampusReconnect.exe.sha256 \
+            dist/CampusReconnectSetup.exe \
+            dist/CampusReconnectSetup.exe.sha256 \
+            dist/build_info.json

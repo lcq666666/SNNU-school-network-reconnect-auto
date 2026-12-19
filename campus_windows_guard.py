@@ -35,11 +35,28 @@ class GuardResult:
     detail: str
 
 
+def _decode_output(data) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, str):
+        return data
+    raw = bytes(data)
+    for encoding in ("utf-8", "gbk"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def _default_run(args, **kwargs):
-    return subprocess.run(args, capture_output=True, text=True, check=False,
-                          timeout=10,
-                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                          **kwargs)
+    result = subprocess.run(args, capture_output=True, check=False,
+                            timeout=10,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            **kwargs)
+    return subprocess.CompletedProcess(
+        result.args, result.returncode,
+        _decode_output(result.stdout), _decode_output(result.stderr))
 
 
 def _parse_number(text: str) -> Optional[int]:
@@ -59,50 +76,92 @@ def _active_scheme(run: Callable) -> Optional[str]:
     return match.group(1) if match else None
 
 
+_SECTION_HEADER_RE = re.compile(
+    r"^\s*(?:power\s+scheme\s+guid|电源方案\s*guid|subgroup\s+guid|子组\s*guid)\s*[:：]",
+    re.IGNORECASE,
+)
+_SETTING_HEADER_RE = re.compile(
+    r"^\s*(?:power\s+setting\s+guid|电源设置\s*guid)\s*[:：]",
+    re.IGNORECASE,
+)
+_SETTING_ALIAS_PAREN_RE = re.compile(
+    r"\(\s*(standbyidle|hibernateidle)\s*\)",
+    re.IGNORECASE,
+)
+_GUID_ALIAS_RE = re.compile(
+    r"^\s*(?:guid\s+alias|guid\s*别名)\s*[:：]\s*(\S+)\s*$",
+    re.IGNORECASE,
+)
+_AC_INDEX_RE = re.compile(
+    r"^\s*(?:current\s+ac\s+power\s+setting\s+index|当前交流电源设置索引)\s*[:：]\s*(0x[0-9a-f]+)\s*$",
+    re.IGNORECASE,
+)
+_DC_INDEX_RE = re.compile(
+    r"^\s*(?:current\s+dc\s+power\s+setting\s+index|当前直流电源设置索引)\s*[:：]\s*(0x[0-9a-f]+)\s*$",
+    re.IGNORECASE,
+)
+_ALIAS_TO_SETTING = {"standbyidle": "standby", "hibernateidle": "hibernate"}
+
+
 def _read_power_values(run: Callable, scheme: str) -> Optional[dict]:
     result = run(["powercfg.exe", "/query", scheme])
     if result.returncode != 0:
         return None
-    lines = (result.stdout or "").splitlines()
-    values = {}
-    current_setting = None
-    seen_scopes = set()
+    lines = _decode_output(result.stdout).splitlines()
+    values: dict[str, int] = {}
+    current_setting: Optional[str] = None
+    seen_scopes: set[tuple[str, str]] = set()
+
+    def _enter_setting(alias: str) -> None:
+        nonlocal current_setting
+        current_setting = _ALIAS_TO_SETTING[alias.lower()]
+        seen_scopes.discard((current_setting, "ac"))
+        seen_scopes.discard((current_setting, "dc"))
+        values.pop(current_setting + "_ac", None)
+        values.pop(current_setting + "_dc", None)
+
     for raw in lines:
-        line = raw.strip().lower()
-        # The English aliases normally appear in parentheses even on a
-        # Chinese Windows installation.  Accept localized labels as well.
-        if "standbyidle" in line or "睡眠" in line:
-            current_setting = "standbyidle"
-            seen_scopes.discard(current_setting)
-        elif "hibernateidle" in line or "休眠" in line:
-            current_setting = "hibernateidle"
-            seen_scopes.discard(current_setting)
+        if _SECTION_HEADER_RE.match(raw):
+            current_setting = None
+            continue
+        if _SETTING_HEADER_RE.match(raw):
+            current_setting = None
+            paren_match = _SETTING_ALIAS_PAREN_RE.search(raw)
+            if paren_match is not None:
+                _enter_setting(paren_match.group(1))
+            continue
+        alias_match = _GUID_ALIAS_RE.match(raw)
+        if alias_match is not None:
+            alias = alias_match.group(1).lower()
+            if alias in _ALIAS_TO_SETTING:
+                _enter_setting(alias)
+            else:
+                current_setting = None
+            continue
         if current_setting is None:
             continue
-        # ``powercfg /query`` localizes the AC/DC label.  The effective value
-        # is still the hexadecimal index; use the label when present and the
-        # order within a setting block as a locale-independent fallback.
-        value = _parse_number(raw) if "0x" in line else None
-        if value is not None:
-            if "current ac" in line or "交流" in line or "ac" in line:
-                scope = "ac"
-            elif "current dc" in line or "直流" in line or "dc" in line:
-                scope = "dc"
-            else:
-                scope = "ac" if (current_setting, "ac") not in seen_scopes else "dc"
-            key = ("standby" if current_setting == "standbyidle" else "hibernate") \
-                + "_" + scope
-            if key is not None:
-                values[key] = value
-            seen_scopes.add((current_setting, scope))
-            if (current_setting, "ac") in seen_scopes and (current_setting, "dc") in seen_scopes:
-                current_setting = None
+        ac_match = _AC_INDEX_RE.match(raw)
+        dc_match = _DC_INDEX_RE.match(raw) if ac_match is None else None
+        if ac_match is not None:
+            scope = "ac"
+            value = int(ac_match.group(1), 16)
+        elif dc_match is not None:
+            scope = "dc"
+            value = int(dc_match.group(1), 16)
+        else:
+            continue
+        values[current_setting + "_" + scope] = value
+        seen_scopes.add((current_setting, scope))
+        if (current_setting, "ac") in seen_scopes and (current_setting, "dc") in seen_scopes:
+            current_setting = None
     # powercfg /query emits the setting name and both AC/DC indexes.  If a
     # localized output cannot be parsed, fail closed and leave the plan alone.
     return values if len(values) == len(POWER_GROUPS) else None
 
 
 def _change(run: Callable, scheme: str, option: str) -> bool:
+    # ``powercfg /change`` accepts no scheme GUID and always modifies the
+    # currently active plan; callers must verify ``scheme`` is active first.
     result = run(["powercfg.exe", "/change", option, "0"])
     return result.returncode == 0
 
@@ -196,6 +255,17 @@ def configure_power(*, backup_path: Path, run: Callable = _default_run) -> Guard
         return GuardResult(True, False, False,
                            "电源恢复记录保存失败：%s" % type(exc).__name__)
 
+    current_active = _active_scheme(run)
+    if not current_active or current_active.casefold() != scheme.casefold():
+        if previous_backup is None:
+            backup_path.unlink(missing_ok=True)
+        else:
+            try:
+                atomic_json(backup_path, previous_backup)
+            except OSError:
+                pass
+        return GuardResult(True, False, False, "活动电源计划已变化，本轮跳过修改")
+
     changed = False
     try:
         for key, (_, _, option) in POWER_GROUPS.items():
@@ -235,15 +305,21 @@ def restore_power(*, backup_path: Path, run: Callable = _default_run) -> bool:
         return False
     try:
         data = _normalize_backup(json.loads(path.read_text(encoding="utf-8")))
-        active_scheme = _active_scheme(run) or data["active_scheme"]
-        if active_scheme not in data["plans"]:
-            return False
+        current_active = _active_scheme(run)
         for scheme, values in data["plans"].items():
             if not _restore(run, scheme, values, activate=False):
                 return False
-        result = run(["powercfg.exe", "/setactive", active_scheme])
-        if result.returncode != 0:
-            return False
+        if current_active is None:
+            active_to_set = data["active_scheme"]
+        elif any(current_active.casefold() == s.casefold() for s in data["plans"]):
+            active_to_set = current_active
+        else:
+            # User switched to a 3rd plan not in the backup; keep it active.
+            active_to_set = None
+        if active_to_set is not None:
+            result = run(["powercfg.exe", "/setactive", active_to_set])
+            if result.returncode != 0:
+                return False
     except (OSError, ValueError, TypeError, KeyError):
         return False
     path.unlink(missing_ok=True)

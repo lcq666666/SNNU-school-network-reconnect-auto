@@ -14,6 +14,7 @@ def quiet_probe(probe, sample):
         return False
     # Background TLS sockets are common while idle. Unknown owners, secondary
     # channels and additional UDP endpoints must not authorize failback.
+    client_443 = service_443 = other_443 = 0
     for row in probe.ports:
         if row.get("state") != "Established":
             continue
@@ -21,9 +22,25 @@ def quiet_probe(probe, sample):
         if name not in ("gameviewer", "gameviewerlauncher", "gameviewerserver",
                         "tailscaled") or row.get("remote_port") != 443:
             return False
+        if name in ("gameviewer", "gameviewerlauncher"):
+            client_443 += 1
+        elif name == "gameviewerserver":
+            service_443 += 1
+        else:
+            other_443 += 1
+    if client_443 > 1 or service_443 > 1 or other_443 > 1:
+        return False
+    if len(probe.udp_endpoints) > 1:
+        return False
     for row in probe.udp_endpoints:
-        if names.get(row.get("pid")) not in ("gameviewer", "gameviewerserver",
-                                               "tailscaled", "teamviewer_service"):
+        owner = names.get(row.get("pid"))
+        if owner not in ("gameviewer", "gameviewerserver",
+                         "tailscaled", "teamviewer_service"):
+            return False
+        remote = str(row.get("remote_address") or "").strip()
+        if remote not in ("", "*", "0.0.0.0", "::"):
+            return False
+        if row.get("remote_port") not in (None, 0, "0", ""):
             return False
     return True
 

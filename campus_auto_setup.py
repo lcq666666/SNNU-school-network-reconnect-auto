@@ -9,6 +9,8 @@ import time
 
 from campus_proxy_compat import merge_bypass
 
+CLIENT_EXECUTABLES = ("clash verge.exe", "clash-verge.exe", "clash-verge-rev.exe", "verge.exe")
+
 
 @dataclass(frozen=True)
 class SetupResult:
@@ -40,7 +42,12 @@ class AutomaticSetup:
         changed = False
         if pending is not None:
             # Existing conflict checks prevent overwriting later user changes.
-            journal = json.loads(Path(pending).read_text(encoding="utf-8"))
+            try:
+                journal = json.loads(Path(pending).read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                return SetupResult(False, "上次代理恢复记录已损坏，已保留现状等待人工处理")
+            if not isinstance(journal, dict):
+                return SetupResult(False, "上次代理恢复记录格式无效，已保留现状等待人工处理")
             if (journal.get("root") and self.compat.client_running()
                     and not self.allow_client_restart):
                 return SetupResult(False, "联网软件运行中，上次配置恢复将在它退出后继续")
@@ -71,7 +78,7 @@ class AutomaticSetup:
                 False, "基础联网保护已就绪；完整兼容规则将在联网软件退出后自动保存", changed)
         if self.cancelled():
             return SetupResult(False, "在线守护已暂停", changed)
-        token = self.lifecycle.pause()
+        token = self.lifecycle.pause() if self.allow_client_restart else []
         try:
             if self.cancelled():
                 return SetupResult(False, "在线守护已暂停", changed)
@@ -108,7 +115,7 @@ class WindowsClientLifecycle:
         for row in rows:
             path = row.get("executable")
             if (not isinstance(path, str) or not Path(path).is_absolute()
-                    or Path(path).name.lower() not in ("clash-verge.exe", "clash-verge-rev.exe")
+                    or Path(path).name.lower() not in CLIENT_EXECUTABLES
                     or not Path(path).is_file()):
                 raise OSError("上次联网软件的启动位置已变化")
             token.append((0, path))
@@ -119,7 +126,7 @@ class WindowsClientLifecycle:
         from tools.netdiag import PowerShellRunner
         code, output, _ = PowerShellRunner(timeout=5).run(
             "automatic_setup_clients", "Get-CimInstance Win32_Process | Where-Object { "
-            "$_.Name -in @('clash-verge.exe','clash-verge-rev.exe') } "
+            "$_.Name -in @('clash verge.exe','clash-verge.exe','clash-verge-rev.exe','verge.exe') } "
             "| Select-Object ProcessId,ExecutablePath | ConvertTo-Json -Compress")
         if code:
             raise OSError("联网软件状态暂时无法读取")
@@ -133,7 +140,7 @@ class WindowsClientLifecycle:
             pid, name = row.get("ProcessId"), row.get("ExecutablePath")
             if (not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0
                     or not isinstance(name, str) or not Path(name).is_absolute()
-                    or Path(name).name.lower() not in ("clash-verge.exe", "clash-verge-rev.exe")
+                    or Path(name).name.lower() not in CLIENT_EXECUTABLES
                     or not Path(name).is_file()):
                 raise OSError("联网软件启动位置暂时无法确认")
             result.append((pid, name))

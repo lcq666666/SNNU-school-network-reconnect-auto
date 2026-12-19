@@ -317,8 +317,14 @@ def test_r75_05_failed_rollback_must_keep_recovery_record():
     ``_finish`` → ``journal.record_finished`` 清空 ``pending``；回滚失败时
     恢复信息随之丢失，系统停在未知路由状态却被记为 ``ROLLED_BACK``。
     """
-    ops = FakeRouteOps(metrics={}, egress={"8.8.8.8": ETH_IF,
-                                           "2606:4700:4700::1111": ETH_IF},
+    metrics = {
+        ETH_IF: {"alias": "以太网", "ipv4_metric": 10, "ipv6_metric": 10,
+                 "ipv4_automatic": "Enabled", "ipv6_automatic": "Enabled"},
+        WIFI_IF: {"alias": "WLAN", "ipv4_metric": 50, "ipv6_metric": 50,
+                  "ipv4_automatic": "Enabled", "ipv6_automatic": "Enabled"},
+    }
+    ops = FakeRouteOps(metrics=metrics, egress={"8.8.8.8": ETH_IF,
+                                                "2606:4700:4700::1111": ETH_IF},
                        set_ok=True, restore_ok=False, apply_egress=False)
     journal = rg.RouteJournal()                 # 内存日志（零真实文件写入）
     guard = rg.RouteGuard(ops=ops, ethernet_if=ETH_IF, wifi_if=WIFI_IF,
@@ -425,8 +431,14 @@ def test_r75_07_permission_failure_must_not_retry_every_cycle():
     ``_note_switch()``，切换冷却未登记；下一轮检测 ``switch_allowed`` 仍为真，
     于是每 15s 重试一次写 Metric（违反 AGENTS §3.11）。
     """
-    ops = FakeRouteOps(metrics={}, egress={"8.8.8.8": ETH_IF,
-                                           "2606:4700:4700::1111": ETH_IF},
+    metrics = {
+        ETH_IF: {"alias": "以太网", "ipv4_metric": 10, "ipv6_metric": 10,
+                 "ipv4_automatic": "Enabled", "ipv6_automatic": "Enabled"},
+        WIFI_IF: {"alias": "WLAN", "ipv4_metric": 50, "ipv6_metric": 50,
+                  "ipv4_automatic": "Enabled", "ipv6_automatic": "Enabled"},
+    }
+    ops = FakeRouteOps(metrics=metrics, egress={"8.8.8.8": ETH_IF,
+                                                "2606:4700:4700::1111": ETH_IF},
                        set_ok=False)
     attempts: list = []
     real_set_metric = ops.set_metric

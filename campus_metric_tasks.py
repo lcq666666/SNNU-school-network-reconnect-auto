@@ -94,7 +94,7 @@ def task_script(names, install=False):
             + "$template='" + template + "'\n$install=$" + str(bool(install)).lower() + "\n" + _TASKS)
 
 
-def _run(code, timeout=25):
+def _run(code, timeout=35):
     if os.name != "nt":
         return False
     try:
@@ -146,16 +146,26 @@ class TaskWriter:
 if($task.State -ne 3){exit 14}
 $before=$task.LastRunTime
 $null=$task.Run($null)
+$sawRunning=$false
 for($i=0; $i -lt 90; $i++){
     Start-Sleep -Milliseconds 250
     $last=$folder.GetTask($name)
-    if($last.State -eq 3 -and $last.LastRunTime -gt $before){
+    if($last.State -ne 3){$sawRunning=$true; continue}
+    if($last.LastRunTime -gt $before){
         if($last.LastTaskResult -eq 0){exit 0}
         exit 15
     }
+    if($sawRunning -and $last.LastRunTime -eq $before){break}
+}
+$last=$folder.GetTask($name)
+if($last.State -eq 3 -and $last.LastRunTime -eq $before){
+    $a=@(Get-NetAdapter -Physical | Where-Object {([guid]$_.InterfaceGuid).ToString() -eq $parts[2]})
+    if($a.Count -ne 1){exit 16}
+    $x=Get-NetIPInterface -PolicyStore ActiveStore -InterfaceIndex $a[0].ifIndex -AddressFamily $parts[3] -ErrorAction Stop
+    if(($v -eq 'auto' -and $x.AutomaticMetric -eq 'Enabled') -or ($v -ne 'auto' -and $x.InterfaceMetric -eq [int]$v -and $x.AutomaticMetric -eq 'Disabled')){exit 0}
 }
 exit 16
-""")
+""", timeout=35)
 
     def set_metric(self, index, family, metric):
         return self._set(index, family, metric)

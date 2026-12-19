@@ -508,6 +508,8 @@ class NetworkFailoverManager:
 
         self.last_tick_at = now
         self.history.append((now, self.state))
+        if len(self.history) > 200:
+            del self.history[:-200]
         preferred = self.state.preferred
         if self.mode is FailoverMode.LOCKED and self.lock_target:
             # 手动锁定：优先路径固定为锁定目标（方案 §11），零执行。
@@ -652,7 +654,13 @@ class NetworkFailoverManager:
                 return state
             if state in (FailoverState.ETHERNET_PRIMARY, FailoverState.ETHERNET_SUSPECT,
                          FailoverState.WIFI_SWITCHING, FailoverState.ETHERNET_FAILBACK):
-                return FailoverState.WIFI_PREPARING if wifi_captive else FailoverState.BOTH_OFFLINE
+                if wifi_captive:
+                    return FailoverState.WIFI_PREPARING
+                if wifi_fail:
+                    return FailoverState.BOTH_OFFLINE
+                notes.append("Wi-Fi 状态不可判定（%s）：保持当前状态"
+                             % self._state_text(wifi_state))
+                return state
 
         # ---- ETHERNET_PRIMARY：有线主用 ---- #
         if state is FailoverState.ETHERNET_PRIMARY:
@@ -815,6 +823,10 @@ class NetworkFailoverManager:
                                        wifi_metric=policy.wifi_interface_metric)
                 if outcome.attempted:
                     self._note_switch(now)
+                if self.mode.executes and not outcome.executed:
+                    notes.append("回退以太网优先动作未执行（%s）：保持切换验证等待"
+                                 % (outcome.detail or "未执行"))
+                    return state
                 return FailoverState.ETHERNET_PRIMARY
             if self._timeout(now, policy.switch_timeout):
                 return self._manual("切换未生效且无法确认实际出口（未通过验证）", notes)
@@ -828,7 +840,7 @@ class NetworkFailoverManager:
                              "≥%.0fs）" % (policy.recovery_min_successes,
                                            policy.recovery_stable_seconds))
                 return FailoverState.ETHERNET_RECOVERY_CHECK
-            if wifi_captive and eth_fail:
+            if wifi_captive and not eth_ok:
                 notes.append("当前无线出口需要重新认证：进入 SNNU 恢复流程")
                 return FailoverState.WIFI_PREPARING
             if wifi_fail:
@@ -844,6 +856,8 @@ class NetworkFailoverManager:
         # ---- ETHERNET_RECOVERY_CHECK：检查有线恢复稳定性 ---- #
         if state is FailoverState.ETHERNET_RECOVERY_CHECK:
             if eth_ok:
+                if self.recovery_since is None:
+                    self.recovery_since = now
                 self.recovery_successes += 1
                 elapsed = (now - self.recovery_since
                            if self.recovery_since is not None else 0.0)
@@ -888,7 +902,9 @@ class NetworkFailoverManager:
             if eth_fail:
                 notes.append("恢复观察期有线再次失败：回到 Wi-Fi 接管并重置观察窗口")
                 return FailoverState.WIFI_BACKUP_ACTIVE
-            notes.append("恢复观察期有线状态不可判定（%s）：保持观察"
+            self.recovery_since = None
+            self.recovery_successes = 0
+            notes.append("恢复观察期有线状态不可判定（%s）：重置观察窗口并保持观察"
                          % self._state_text(eth_state))
             return state
 
@@ -900,11 +916,26 @@ class NetworkFailoverManager:
                 notes.append("已证实系统默认出口回到以太网（ifIndex=%s）：切回完成"
                              % eth_if)
                 return FailoverState.ETHERNET_PRIMARY
-            if eth_fail:
-                notes.append("切回后发现有线仍不稳定：撤销本次切换，重新进入观察期")
-                return FailoverState.WIFI_BACKUP_ACTIVE
-            if self._timeout(now, policy.switch_timeout):
-                notes.append("切回未通过出口验证：撤销本次切换，重新进入观察期")
+            if eth_fail or self._timeout(now, policy.switch_timeout):
+                reason = ("切回后发现有线仍不稳定：撤销本次切换，回退 Wi-Fi 优先"
+                          if eth_fail else
+                          "切回未通过出口验证：撤销本次切换，回退 Wi-Fi 优先")
+                notes.append(reason)
+                outcome = self._submit(
+                    plan, OpKind.METRIC_WRITE, reason,
+                    target="wifi",
+                    ethernet_metric=policy.ethernet_interface_metric,
+                    wifi_metric=policy.wifi_interface_metric)
+                if outcome.attempted:
+                    self._note_switch(now)
+                if self.mode.executes and not outcome.executed:
+                    if self._timeout(now, policy.switch_timeout):
+                        return self._manual(
+                            "切回撤销失败（%s）：无法确认回退 Wi-Fi 优先"
+                            % (outcome.detail or "未执行"), notes)
+                    notes.append("回退 Wi-Fi 优先动作未执行（%s）：保持 ETHERNET_FAILBACK"
+                                 % (outcome.detail or "未执行"))
+                    return state
                 return FailoverState.WIFI_BACKUP_ACTIVE
             notes.append("等待切回生效与出口验证")
             return state

@@ -26,8 +26,10 @@
 from __future__ import annotations
 
 import json
+import ntpath
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 __all__ = [
@@ -246,29 +248,52 @@ def _path_of(status: RemoteAppStatus, names: Tuple[str, ...]) -> str:
     return ""
 
 
-def launch_command(status: RemoteAppStatus) -> str:
+_ALLOWED_LAUNCH_EXES = frozenset(_norm(name) + ".exe" for name in GAMEVIEWER_USER_PROCESSES)
+
+
+def _is_valid_launch_command(command: str, *, require_exists: bool = False) -> bool:
+    """校验重启命令的可执行文件为受信任的本机绝对路径及 UU 用户态 basename。"""
+    from campus_windows import split_command_line
+
+    args = split_command_line(command)
+    if not args:
+        return False
+    exe = args[0]
+    drive = ntpath.splitdrive(exe)[0]
+    if ('"' in exe or not ntpath.isabs(exe)
+            or len(drive) != 2 or drive[1] != ":" or not drive[0].isalpha()
+            or ntpath.basename(exe).lower() not in _ALLOWED_LAUNCH_EXES):
+        return False
+    if require_exists and not Path(exe).is_file():
+        return False
+    return True
+
+
+def launch_command(status: RemoteAppStatus, *, require_exists: bool = False) -> str:
     """决定「重启 UU 远程」用的命令（**按用户原本的启动方式**，只读推导）。
 
     优先级：
-    1. 自启项里指向 GameViewer 的命令（真机实测为 ``GameViewer --auto-run``）——
-       最贴近用户日常启动路径；
+    1. 自启项里指向受信任 ``GameViewer.exe`` / ``GameViewerLauncher.exe`` 的命令
+       （真机实测为 ``GameViewer --auto-run``）——最贴近用户日常启动路径；
     2. 已在运行的 ``GameViewerLauncher.exe`` / ``GameViewer.exe`` 的可执行路径
        （带引号，避免路径含空格被拆）。
-    找不到则返回 ``""`` ⇒ 调用方须 **fail-closed**（不做任何改动）。
+    找不到或可执行文件 basename/路径不合规时返回 ``""`` ⇒ 调用方须 **fail-closed**。
     """
     for row in status.run_entries:
         command = str(row.get("command") or "").strip()
         if not command:
             continue
-        lowered = command.lower()
-        if any(pattern in lowered for pattern in GAMEVIEWER_PATTERNS):
+        if _is_valid_launch_command(command, require_exists=require_exists):
             return command
 
     path = _path_of(status, ("GameViewerLauncher.exe",)) \
         or _path_of(status, ("GameViewer.exe",))
     if not path:
         return ""
-    return '"%s"' % path
+    candidate = '"%s"' % path
+    if not _is_valid_launch_command(candidate, require_exists=require_exists):
+        return ""
+    return candidate
 
 
 def format_status(status: RemoteAppStatus) -> str:
@@ -331,13 +356,21 @@ class RemoteAppOps:
     launch: Callable[[str], bool]
 
 
+def _read_only_checked(runner: Any, name: str, script: str) -> str:
+    """执行一条**只读**查询；非零退出码或异常直接上抛，供 ``discover()`` 记入 error。"""
+    rc, out, err = runner.run(name, script)
+    if rc != 0:
+        detail = (err or "").strip() or "exit %s" % rc
+        raise RuntimeError("%s 失败（%s）" % (name, detail))
+    return out or ""
+
+
 def _read_only(runner: Any, name: str, script: str) -> str:
     """执行一条**只读**查询并返回 stdout（失败返回空串，不抛异常）。"""
     try:
-        _rc, out, _err = runner.run(name, script)
+        return _read_only_checked(runner, name, script)
     except Exception:                                        # noqa: BLE001
         return ""
-    return out or ""
 
 
 def build_windows_remote_app_ops(runner: Any = None) -> RemoteAppOps:
@@ -353,10 +386,10 @@ def build_windows_remote_app_ops(runner: Any = None) -> RemoteAppOps:
 
     def _list_processes() -> List[Dict[str, Any]]:
         return netdiag.parse_remote_processes(
-            _read_only(runner, "app_processes", READ_ONLY_QUERIES["app_processes"]))
+            _read_only_checked(runner, "app_processes", READ_ONLY_QUERIES["app_processes"]))
 
     def _service_state() -> Dict[str, Any]:
-        text = _read_only(runner, "app_service", READ_ONLY_QUERIES["app_service"])
+        text = _read_only_checked(runner, "app_service", READ_ONLY_QUERIES["app_service"])
         try:
             data: Any = json.loads(text.strip()) if text.strip() else None
         except ValueError:
@@ -371,7 +404,7 @@ def build_windows_remote_app_ops(runner: Any = None) -> RemoteAppOps:
 
     def _run_entries() -> List[Dict[str, Any]]:
         return netdiag.parse_run_entries(
-            _read_only(runner, "run_entries", netdiag.COMMANDS["run_entries"]))
+            _read_only_checked(runner, "run_entries", netdiag.COMMANDS["run_entries"]))
 
     def _kill(pid: int) -> bool:
         from campus_windows import kill_process
@@ -460,6 +493,10 @@ def restart_user_app(ops: Any, *, status: Optional[RemoteAppStatus] = None,
     current = status if status is not None else discover(ops)
     pending = current.user_processes
     if not pending:
+        if current.error:
+            return RestartResult(
+                ok=False, action="failed",
+                detail="探测 UU 远程进程失败（%s）：已中止，未作改动" % current.error)
         return RestartResult(ok=True, action="noop",
                              detail="UU 远程用户态进程未在运行（不启动新实例）")
 
@@ -703,6 +740,10 @@ def restart_after_verified_recovery(
 
     current = status if status is not None else discover(ops)
     if not current.user_processes:
+        if current.error:
+            return result(False, "failed",
+                          "探测 UU 远程进程失败（%s）：已中止，不消耗本世代名额"
+                          % current.error)
         if ledger is not None:
             ledger.consume(epoch)
         return result(True, "noop",

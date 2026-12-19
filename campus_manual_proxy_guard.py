@@ -1,13 +1,15 @@
 """Temporarily disable the Windows manual proxy with ownership checks."""
 import json
 
+from pathlib import Path
+
 from campus_install import atomic_json
 from campus_proxy_compat import local_proxy_endpoint
 
 
 class ManualProxyGuard:
     def __init__(self, journal, snapshot, toggle, probe, application_online, log):
-        self.path = journal
+        self.path = Path(journal)
         self.snapshot = snapshot
         self.toggle = toggle
         self.probe = probe
@@ -18,9 +20,17 @@ class ManualProxyGuard:
 
     def tick(self, *, allowed):
         current = self.snapshot()
-        recorded = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {}
+        recorded = self._load()
+        if recorded is None:
+            self._clear()
+            self.log("临时关闭记录已损坏或格式无效，已清理记录")
+            return "journal_corrupt"
         before = recorded.get("before")
         if before is not None:
+            if not self._valid_before(before):
+                self._clear()
+                self.log("临时关闭记录缺少 ProxyEnable 字段，已清理记录")
+                return "journal_corrupt"
             disabled = dict(before, ProxyEnable=dict(before["ProxyEnable"], value=0))
             if current != disabled:
                 self._clear()
@@ -48,7 +58,12 @@ class ManualProxyGuard:
             return "settings_changed"
         atomic_json(self.path, {"before": current})
         self.toggle(0)
-        if self.application_online():
+        try:
+            online = bool(self.application_online())
+        except Exception as exc:
+            self.log(f"直连复核异常，正在回滚系统代理：{type(exc).__name__}")
+            online = False
+        if online:
             self.log("直连复核通过，Windows 系统代理已临时关闭")
             return "temporarily_disabled"
         disabled = dict(current, ProxyEnable=dict(current["ProxyEnable"], value=0))
@@ -66,6 +81,21 @@ class ManualProxyGuard:
         self._samples += int(bool(success))
         return self._samples >= 3
 
+    def _load(self):
+        if not self.path.exists():
+            return {}
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (UnicodeError, json.JSONDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    @staticmethod
+    def _valid_before(before):
+        return (isinstance(before, dict)
+                and isinstance(before.get("ProxyEnable"), dict)
+                and "value" in before["ProxyEnable"])
+
     def _clear(self):
-        atomic_json(self.path, {})
+        self.path.unlink(missing_ok=True)
         self._key, self._samples = None, 0

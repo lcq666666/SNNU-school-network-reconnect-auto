@@ -55,13 +55,41 @@ def _host(spec):
 # --------------------------------------------------------------------------- #
 # ① 只解析 IPv4
 # --------------------------------------------------------------------------- #
-def test_f7513_probe_session_prefers_ipv4_only():
-    """F75-13①：探测会话须只解析 IPv4，避免首选黑洞 IPv6 路径。"""
+def test_f7513_probe_session_prefers_ipv4_only(monkeypatch):
+    """F75-13①：探测会话须在会话级只解析 IPv4，且不修改全局 urllib3 状态。"""
+    from urllib3.exceptions import NewConnectionError
     from urllib3.util import connection as urllib3_connection
 
-    engine.direct_session()
-    assert urllib3_connection.allowed_gai_family() is socket.AF_INET, (
-        "探测会话仍允许 IPv6 解析：DNS 返回 AAAA 时会先撞黑洞再回退（真机 3.25s/超时）")
+    original_gai_family = urllib3_connection.allowed_gai_family
+    before_family = original_gai_family()
+    session = engine.direct_session()
+
+    assert urllib3_connection.allowed_gai_family is original_gai_family, (
+        "direct_session() 不得替换全局 urllib3.util.connection.allowed_gai_family")
+    assert urllib3_connection.allowed_gai_family() == before_family, (
+        "direct_session() 不得改变全局 urllib3.util.connection.allowed_gai_family() 返回值")
+
+    seen_families = []
+
+    def fake_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        seen_families.append(family)
+        raise OSError("stop after capturing address family")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    for scheme, url, port in (
+        ("http", "http://detectportal.firefox.com/", 80),
+        ("https", "https://www.baidu.com/", 443),
+    ):
+        adapter = session.get_adapter(url)
+        pool_cls = adapter.poolmanager.pool_classes_by_scheme[scheme]
+        seen_families.clear()
+        conn = pool_cls.ConnectionCls("detectportal.firefox.com", port)
+        try:
+            conn._new_conn()
+        except NewConnectionError:
+            pass
+        assert seen_families == [socket.AF_INET], (
+            "探测会话 %s 适配器仍允许 IPv6 解析：%r" % (scheme, seen_families))
 
 
 # --------------------------------------------------------------------------- #

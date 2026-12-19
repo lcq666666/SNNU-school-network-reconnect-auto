@@ -2,6 +2,7 @@
 """Fail-closed Windows interface-scoped transport for P7.5-2."""
 from __future__ import annotations
 
+import inspect
 import ipaddress
 import random
 import socket
@@ -12,7 +13,7 @@ from typing import Iterable, Optional
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.connection import HTTPConnection, HTTPSConnection
-from urllib3.connectionpool import HTTPConnectionPool
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.poolmanager import PoolManager
 
 IP_UNICAST_IF = 31
@@ -40,7 +41,7 @@ class _ScopedHTTPConnection(HTTPConnection):
             raise NewConnectionError(
                 self, "interface-scoped connection without transport (fail-closed)")
         try:
-            return transport._connect_socket(self.host, self.port)
+            return transport._connect_socket(self.host, self.port, timeout=self.timeout)
         except OSError as exc:
             raise NewConnectionError(self, str(exc)) from exc
 
@@ -48,10 +49,6 @@ class _ScopedHTTPConnection(HTTPConnection):
 class _ScopedHTTPSConnection(HTTPSConnection):
     def __init__(self, *args, **kwargs):
         self.transport = kwargs.pop("transport", None)
-        # urllib3 performs certificate validation in connect; do not pass pool-only keywords.
-        for key in ("cert_reqs", "ca_certs", "ca_cert_dir", "ca_cert_data",
-                    "ssl_context", "server_hostname"):
-            kwargs.pop(key, None)
         super().__init__(*args, **kwargs)
 
     def _new_conn(self):
@@ -61,7 +58,7 @@ class _ScopedHTTPSConnection(HTTPSConnection):
             raise NewConnectionError(
                 self, "interface-scoped connection without transport (fail-closed)")
         try:
-            return transport._connect_socket(self.host, self.port)
+            return transport._connect_socket(self.host, self.port, timeout=self.timeout)
         except OSError as exc:
             raise NewConnectionError(self, str(exc)) from exc
     def connect(self):
@@ -77,14 +74,26 @@ class _ScopedPool(HTTPConnectionPool):
     def __init__(self, host, port=None, transport=None, **kwargs):
         self.transport = transport
         super().__init__(host, port=port, **kwargs)
+
     def _new_conn(self):
-        conn_kw = dict(self.conn_kw)
-        conn_kw["transport"] = self.transport
-        return self.ConnectionCls(host=self.host, port=self.port, **conn_kw)
+        conn = super()._new_conn()
+        conn.transport = self.transport
+        return conn
 
 
-class _ScopedHTTPSPool(_ScopedPool):
+class _ScopedHTTPSPool(HTTPSConnectionPool):
     ConnectionCls = _ScopedHTTPSConnection
+
+    def __init__(self, host, port=None, transport=None, **kwargs):
+        self.transport = transport
+        super().__init__(host, port=port, **kwargs)
+
+    def _new_conn(self):
+        conn = super()._new_conn()
+        if hasattr(self, "_prepare_conn") and getattr(conn, "cert_reqs", None) is None:
+            conn = self._prepare_conn(conn)
+        conn.transport = self.transport
+        return conn
 
 
 class _ScopedPoolManager(PoolManager):
@@ -175,13 +184,46 @@ class InterfaceTransport:
             sock.close()
             raise
 
-    def _connect_socket(self, host, port):
-        addresses = self.resolve(host) if not self._is_ipv4(host) else [host]
+    def _effective_timeout(self, timeout=None) -> float:
+        if timeout is None:
+            return self.timeout
+        if hasattr(timeout, "connect_timeout"):
+            candidates = [
+                v for v in (timeout.connect_timeout, getattr(timeout, "total", None))
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+            ]
+            if candidates:
+                return float(min(candidates))
+            return self.timeout
+        if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0:
+            return float(timeout)
+        return self.timeout
+
+    def _resolve_with_timeout(self, host, eff_timeout):
+        if getattr(self.resolve, "__func__", None) is InterfaceTransport.resolve:
+            return self.resolve(host, timeout=eff_timeout)
+        try:
+            params = inspect.signature(self.resolve).parameters.values()
+        except (TypeError, ValueError):
+            return self.resolve(host)
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD or p.name == "timeout"
+               for p in params):
+            return self.resolve(host, timeout=eff_timeout)
+        return self.resolve(host)
+
+    def _connect_socket(self, host, port, timeout=None):
+        eff_timeout = self._effective_timeout(timeout)
+        if self._is_ipv4(host):
+            addresses = [host]
+        elif timeout is None:
+            addresses = self.resolve(host)
+        else:
+            addresses = self._resolve_with_timeout(host, eff_timeout)
         last = None
         for address in addresses:
             sock = self._new_socket()
             try:
-                sock.settimeout(self.timeout)
+                sock.settimeout(eff_timeout)
                 sock.connect((address, port))
                 return sock
             except Exception as exc:
@@ -191,20 +233,20 @@ class InterfaceTransport:
 
     def tcp_connect(self, host, port, timeout=None):
         try:
-            sock = self._connect_socket(host, port)
+            sock = self._connect_socket(host, port, timeout=timeout)
             sock.close()
             return True
         except OSError:
             return False
 
-    def _dns_query(self, name, server):
+    def _dns_query(self, name, server, timeout=None):
         query_id = random.randrange(1, 65535)
         qname = _qname(name)
         query = (struct.pack("!HHHHHH", query_id, 0x0100, 1, 0, 0, 0)
                  + qname + struct.pack("!HH", 1, 1))
         sock = self._new_socket(socket.SOCK_DGRAM)
         try:
-            sock.settimeout(self.timeout)
+            sock.settimeout(self._effective_timeout(timeout))
             sock.connect((server, 53))
             sock.send(query)
             data = sock.recv(4096)
@@ -247,10 +289,13 @@ class InterfaceTransport:
         finally:
             sock.close()
 
-    def resolve(self, name):
+    def resolve(self, name, timeout=None):
         for server in self.dns_servers:
             try:
-                result = self._dns_query(name, server)
+                if timeout is None:
+                    result = self._dns_query(name, server)
+                else:
+                    result = self._dns_query(name, server, timeout=timeout)
                 if result:
                     return result
             except OSError:
@@ -267,17 +312,36 @@ class InterfaceTransport:
         session.mount("https://", adapter)
         return True
 
+    @staticmethod
+    def _read_bounded(response, limit: int) -> bytes:
+        iter_content = getattr(response, "iter_content", None)
+        if callable(iter_content):
+            chunks = []
+            total = 0
+            for chunk in iter_content(chunk_size=min(4096, limit)):
+                if not chunk:
+                    continue
+                need = limit - total
+                chunks.append(chunk[:need])
+                total += min(len(chunk), need)
+                if total >= limit:
+                    break
+            return b"".join(chunks)
+        raw_stream = getattr(response, "raw", None)
+        if raw_stream is not None and callable(getattr(raw_stream, "read", None)):
+            return bytes(raw_stream.read(limit) or b"")[:limit]
+        raw = getattr(response, "content", None)
+        return b"" if raw is None else bytes(raw)[:limit]
+
     def http_probe(self, url, timeout=None):
         session = requests.Session()
         response = None
         try:
             self.bind_session(session)
-            response = session.get(url, allow_redirects=False,
+            response = session.get(url, allow_redirects=False, stream=True,
                                    timeout=timeout or self.timeout,
                                    headers={"User-Agent": "CampusReconnect-netdiag/1.0"})
-            raw = getattr(response, "content", None)
-            if raw is None:
-                raw = response.raw.read(512)
+            raw = self._read_bounded(response, 512)
             body = raw[:512].decode(response.encoding or "utf-8", errors="replace")
             return SimpleNamespace(status_code=response.status_code,
                                    redirected=bool(300 <= response.status_code < 400),

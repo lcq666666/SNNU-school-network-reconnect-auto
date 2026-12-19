@@ -663,9 +663,11 @@ def evaluate(report: Any, engine: Any = None, *,
         try:
             online, source = system_probe()
         except Exception:
-            online, source = False, "system_probe 抛错"
-        system.online = bool(online)
-        system.source = str(source or "")
+            system.online = None
+            system.source = "system_probe 抛错"
+        else:
+            system.online = bool(online)
+            system.source = str(source or "")
     else:
         system.evidence.append("未配置系统轴探测（system_probe=None）")
     egress_v4 = (getattr(report, "egress", {}) or {}).get("public_ipv4")

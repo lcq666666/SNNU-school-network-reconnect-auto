@@ -198,6 +198,31 @@ class QtController:
         # Qt choice values are lowercase; keep config canonical for display
         # via SettingsPage.refresh upper-case matching.
         cfg["_standby_detail"] = getattr(self.app, "_standby_detail", None)
+        info = getattr(self.app, "_update_info", None)
+        banner_check = getattr(self.app, "_update_banner_should_show", None)
+        if callable(banner_check):
+            try:
+                show_update = bool(banner_check())
+            except Exception:
+                show_update = False
+        elif info is not None:
+            from campus_update import is_newer
+            tag = (getattr(info, "tag", None)
+                   or (info.get("tag") if isinstance(info, dict) else None))
+            dismissed = cfg.get("update_dismissed_tag") or ""
+            show_update = bool(tag and is_newer(str(tag), self.deps.version)
+                               and str(tag) != dismissed)
+        else:
+            show_update = False
+        if show_update and info is not None:
+            cfg["update_available"] = True
+            cfg["update_info"] = (
+                getattr(info, "tag", None)
+                or (info.get("tag") if isinstance(info, dict) else None)
+                or str(info))
+        else:
+            cfg["update_available"] = False
+            cfg.pop("update_info", None)
         return cfg
 
     def _events(self) -> tuple:
@@ -258,12 +283,27 @@ class QtController:
             failover_text=failover_text, update_text=update_text,
             account_label=self._account_label)
 
+    def download_update(self) -> bool:
+        """Delegate update download to the tray app when available."""
+        handler = getattr(self.app, "_on_update_download", None)
+        if not callable(handler):
+            notify = getattr(self.app, "notify", None)
+            if callable(notify):
+                notify("下载更新", "当前环境不支持应用内下载更新。")
+            else:
+                self._error("下载更新", "当前环境不支持应用内下载更新。")
+            return False
+        handler()
+        return True
+
     # -- command routing -------------------------------------------------------
     def handle_overview(self, command: str) -> None:
         if command == "detect_now":
             self.app.on_detect_now()
         elif command == "reconnect":
             self.app.on_reconnect()
+        elif command == "download_update":
+            self.download_update()
 
     def handle_priority(self, command: str, payload) -> None:
         if command == "save_backup_wifi":
@@ -287,6 +327,7 @@ class QtController:
         actions = {
             "credentials": self.open_credentials,
             "check_update": self.app.on_check_update_now,
+            "download_update": self.download_update,
             "proxy_compat": self.open_proxy,
             "restart_uu": self.app.on_restart_uu_remote,
             "detect_now": self.app.on_detect_now,

@@ -107,6 +107,30 @@ def _label(text: str, name: str = "", wrap: bool = False) -> QLabel:
     return widget
 
 
+def _extract_update_banner(state, config) -> tuple[bool, str]:
+    """Return ``(visible, text)`` from optional snapshot update fields."""
+    available = config.get("update_available") if isinstance(config, dict) else None
+    info = config.get("update_info") if isinstance(config, dict) else None
+    if available is None and state is not None:
+        available = getattr(state, "update_available", None)
+    if info is None and state is not None:
+        info = getattr(state, "update_info", None)
+    if available is False:
+        return False, ""
+    tag = ""
+    if isinstance(info, str):
+        tag = info.strip()
+    elif isinstance(info, dict):
+        tag = str(info.get("tag") or info.get("name") or "").strip()
+    elif info is not None and info is not False:
+        tag = str(getattr(info, "tag", "") or getattr(info, "name", "") or "").strip()
+    if tag:
+        return True, f"发现新版本 {tag}"
+    if available is True:
+        return True, "发现新版本，可立即下载更新"
+    return False, ""
+
+
 def _button(text: str, name: str) -> QPushButton:
     widget = QPushButton(text)
     widget.setObjectName(name)
@@ -220,6 +244,7 @@ class CampusMainWindow(QMainWindow):
 
         self._apply_theme()
         self.render(self._state)
+        self._sync_update_banner(self._state, effective_config)
         self.show_page("overview")
 
     # -- construction ----------------------------------------------------
@@ -300,6 +325,23 @@ class CampusMainWindow(QMainWindow):
     def _build_overview(self) -> QWidget:
         page, layout = self._page(
             "概览", "当前靠哪条网工作、为什么还没恢复、下一步做什么，一眼看清。")
+        banner = QFrame()
+        banner.setObjectName("card")
+        banner_layout = QHBoxLayout(banner)
+        banner_layout.setContentsMargins(18, 12, 18, 12)
+        banner_layout.setSpacing(12)
+        self._update_banner_label = _label("", "cardTitle", wrap=True)
+        self._update_banner_label.setTextFormat(Qt.TextFormat.PlainText)
+        download_btn = _button("下载更新", "primary")
+        download_btn.clicked.connect(
+            lambda: self.command_requested.emit("download_update"))
+        banner_layout.addWidget(self._update_banner_label, 1)
+        banner_layout.addWidget(download_btn)
+        banner.setVisible(False)
+        self._update_banner = banner
+        self._update_banner_button = download_btn
+        layout.addWidget(banner)
+
         hero = QFrame()
         hero.setObjectName("hero")
         hero_layout = QVBoxLayout(hero)
@@ -474,6 +516,11 @@ class CampusMainWindow(QMainWindow):
         self._force_close = True
         self.close()
 
+    def _sync_update_banner(self, state, config) -> None:
+        visible, text = _extract_update_banner(state, config)
+        self._update_banner_label.setText(text)
+        self._update_banner.setVisible(visible)
+
     def apply_snapshot(self, state=None, config=None, events=None,
                        backup_entries=None, candidates=None,
                        status_lines=None, failover_text=None,
@@ -481,8 +528,16 @@ class CampusMainWindow(QMainWindow):
         """Feed one controller snapshot into all four pages (read-only)."""
         if state is not None:
             self.render(state)
-            if config and config.get("_standby_detail"):
+            if (config and state.active_path == "ethernet"
+                    and config.get("_standby_detail")):
                 self._card_widgets["wifi"][1].setText(config["_standby_detail"])
+        if config is not None or (
+            state is not None and (
+                hasattr(state, "update_available")
+                or hasattr(state, "update_info")
+            )
+        ):
+            self._sync_update_banner(state, config)
         if backup_entries is not None or candidates is not None:
             self.priority_page.set_snapshot(
                 backup_entries if backup_entries is not None

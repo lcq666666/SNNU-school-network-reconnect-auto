@@ -87,11 +87,11 @@ SETTINGS_SPEC = (
     SettingSpec("clash_keep", "网络切换期间保持 Clash 原样（默认）",
                 "网络", "设置 · 高级/网络", "switch", True),
     SettingSpec("snapshot_max_age", "快照有效期（秒）",
-                "网络", "设置 · 高级/网络", "number", 10, 2, 60),
+                "网络", "设置 · 高级/网络", "number", 30, 2, 30),
     SettingSpec("snapshot_timeout", "采集超时（秒）",
-                "网络", "设置 · 高级/网络", "number", 8, 3, 60),
+                "网络", "设置 · 高级/网络", "number", 45, 3, 60),
     SettingSpec("snapshot_interval", "采集最小间隔（秒）",
-                "网络", "设置 · 高级/网络", "number", 5, 1, 60),
+                "网络", "设置 · 高级/网络", "number", 3, 1, 30),
     SettingSpec("auto_wifi_radio_enabled", "断网时自动打开 Wi-Fi",
                 "网络", "在线守护 · 日常开关", "switch", False),
     SettingSpec("allow_manual_proxy_recovery",
@@ -241,6 +241,21 @@ def checklist_markdown() -> str:
         "",
     ]
     return "\n".join(lines)
+
+
+def _has_update_available(config: Mapping) -> bool:
+    available = config.get("update_available")
+    info = config.get("update_info")
+    if available is False:
+        return False
+    if available is True:
+        return True
+    if isinstance(info, str):
+        return bool(info.strip())
+    if isinstance(info, Mapping):
+        return bool(str(info.get("tag") or info.get("name") or "").strip())
+    return bool(info is not None and info is not False and (
+        getattr(info, "tag", "") or getattr(info, "name", "")))
 
 
 def _label(text: str, name: str = "", wrap: bool = False) -> QLabel:
@@ -550,6 +565,12 @@ class SettingsPage(QWidget):
         check_button.clicked.connect(
             lambda: self.command_requested.emit("check_update", None))
         update_row.addWidget(check_button)
+        self.download_update_button = _button("下载更新", "primary")
+        self.download_update_button.clicked.connect(
+            lambda: self.command_requested.emit("download_update", None))
+        self.download_update_button.setVisible(
+            _has_update_available(self._config))
+        update_row.addWidget(self.download_update_button)
         frame_layout.addLayout(update_row)
         layout.addWidget(frame)
 
@@ -692,7 +713,9 @@ class SettingsPage(QWidget):
         for first, second in choices:
             label, value = (second, first) if value_first else (first, second)
             combo.addItem(label, value)
-            if value == current:
+            if value == current or (
+                    key == "failover_mode" and isinstance(current, str)
+                    and str(value).upper() == current.upper()):
                 combo.setCurrentIndex(combo.count() - 1)
         combo.currentIndexChanged.connect(
             lambda _index, k=key, t=title, c=combo:
@@ -707,10 +730,18 @@ class SettingsPage(QWidget):
             answer = QMessageBox.question(
                 self, AUTO_CONFIRM_TITLE, AUTO_CONFIRM_TEXT)
             if answer != QMessageBox.StandardButton.Yes:
+                previous = str(config_value(self._config, key) or "monitor")
+                restore_index = 0
+                for index in range(combo.count()):
+                    data = str(combo.itemData(index) or "")
+                    if data.upper() == previous.upper() and data.upper() != "AUTO":
+                        restore_index = index
+                        break
+                restore_label = combo.itemText(restore_index)
                 QMessageBox.information(
-                    self, "未授权", "已保持「仅监测」，未启用智能自动。")
+                    self, "未授权", f"已保持「{restore_label}」，未启用智能自动。")
                 combo.blockSignals(True)
-                combo.setCurrentIndex(0)
+                combo.setCurrentIndex(restore_index)
                 combo.blockSignals(False)
                 return
             self._config["auto_switch_authorized"] = True
@@ -778,6 +809,8 @@ class SettingsPage(QWidget):
                         pass
         self.update_row.set_checked(bool(config_value(
             self._config, "update_check_enabled")))
+        self.download_update_button.setVisible(
+            _has_update_available(self._config))
         if status_lines is not None:
             self._diag_label.setText(
                 "\n".join(status_lines) if status_lines else "运行状态待确认")

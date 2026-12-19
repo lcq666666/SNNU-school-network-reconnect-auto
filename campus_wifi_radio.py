@@ -74,7 +74,7 @@ def wlan(guid):
 
 def ensure_radio(app, wifi, *, clock=time.monotonic, pause=time.sleep):
     """Only turn on a verified software-off radio. Never disable or cycle it."""
-    from campus_recovery_deadline import operation_timeout
+    from campus_recovery_deadline import CampusDeadlineExpired, operation_timeout
 
     def permitted():
         cfg = app.get_config()
@@ -119,6 +119,8 @@ def ensure_radio(app, wifi, *, clock=time.monotonic, pause=time.sleep):
                 if attempt < 12:
                     pause(operation_timeout(0.5))
             raise RepairDeferred("已请求打开 Wi-Fi，状态回读尚未确认")
+    except CampusDeadlineExpired:
+        raise
     except (OSError, ValueError) as exc:
         app._radio_retry_at = clock() + 60
         raise RepairDeferred("Windows 无线状态读取或开启失败，错误码 %s" %

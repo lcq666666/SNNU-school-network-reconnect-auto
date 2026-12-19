@@ -523,7 +523,7 @@ class TraySnapshotSource:
         self._hard_inflight_limit = self._max_inflight * 2
         self._spawn = spawn or _default_spawn
         self._log = log
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
         self._snapshot: Optional[NetworkHealthSnapshot] = None
         self._snapshot_at: Optional[float] = None
@@ -1043,6 +1043,8 @@ class RefusingExecutor:
 
         kind = getattr(request, "kind", None)
         self.refused.append(kind)
+        if len(self.refused) > 200:
+            del self.refused[:-200]
         if self._log is not None:
             self._log("拒绝执行 %s：%s"
                       % (getattr(kind, "value", "?"), self.reason))
@@ -1158,11 +1160,15 @@ class GradedExecutor:
         reason = self.block_reason(label)
         if reason:
             self.refused.append((kind, reason))
+            if len(self.refused) > 200:
+                del self.refused[:-200]
             self._note("拒绝执行 %s：%s" % (label or "?", reason))
             return OpOutcome(kind, gate_passed=True, attempted=False,
                              executed=False, detail="拒绝执行：%s" % reason)
         outcome = self._invoke_delegate(request, kind)
         self.allowed.append((self.epoch, kind, self.now, outcome))
+        if len(self.allowed) > 200:
+            del self.allowed[:-200]
         if outcome.attempted:
             self._epoch_counts[self.epoch] = self._epoch_counts.get(self.epoch, 0) + 1
             self._last_attempt_at = self.now

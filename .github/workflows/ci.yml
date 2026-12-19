@@ -62,6 +62,10 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements-lock.txt
 
+      - name: Install Inno Setup
+        shell: powershell
+        run: choco install innosetup --no-progress --yes
+
       # 测试与 ruff 已在上游 job 单独执行，此处跳过以免重复。
       - name: Build release artifacts
         run: python tools/build_release.py --skip-checks
@@ -73,3 +77,4 @@ jobs:
           path: |
             dist/build_info.json
             dist/CampusReconnect.exe.sha256
+            dist/CampusReconnectSetup.exe.sha256

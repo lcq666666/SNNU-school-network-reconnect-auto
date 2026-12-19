@@ -124,7 +124,8 @@ def _identity_matches(session, base, wifi, mac, account, log=lambda message: Non
         if operator:
             expected += "@" + operator
         if details.owners and (len(details.owners) != 1 or
-                               (details.owners[0] if operator else normalize_account(details.owners[0])) != expected):
+                               (details.owners[0].casefold() != expected.casefold() if operator
+                                else normalize_account(details.owners[0]) != expected)):
             log("无线身份复核：设备页账号不一致")
             return False
         for row in details.rows:
@@ -161,7 +162,8 @@ def _identity_matches(session, base, wifi, mac, account, log=lambda message: Non
 
 def reset_wireless_session(*, session, wifi, mac, account, journal, primary_ready,
                            relogin, enabled=False, cancelled=lambda: False,
-                           clock=time.time, log=lambda message: None, expected_port=None, operator=None):
+                           clock=time.time, log=lambda message: None, expected_port=None,
+                           operator=None, reset_interval=RESET_INTERVAL):
     """Return the relogin result, or None when renewal cannot be safely attempted.
 
     The caller owns the single recovery worker. A second thread is refused here.
@@ -170,6 +172,13 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
     if not enabled or cancelled() or not _LOCK.acquire(blocking=False):
         return None
     try:
+        try:
+            interval = float(RESET_INTERVAL if reset_interval is None else reset_interval)
+            if not math.isfinite(interval):
+                interval = float(RESET_INTERVAL)
+            interval = max(0.0, interval)
+        except (TypeError, ValueError):
+            interval = float(RESET_INTERVAL)
         now = clock()
         if journal.exists():
             try:
@@ -179,9 +188,9 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
             except (OSError, ValueError, KeyError, TypeError):
                 log("无线会话恢复记录无法读取，保留现有会话")
                 return None
-            if now - last < RESET_INTERVAL:
-                remaining = int(max(0, RESET_INTERVAL - (now - last)))
-                log("无线旧会话重建处于 6 小时冷却，还需 %d 秒" % remaining)
+            if now - last < interval:
+                remaining = int(max(0, interval - (now - last)))
+                log("无线旧会话重建处于冷却（%d 秒），还需 %d 秒" % (int(interval), remaining))
                 return None
         adapter = session.get_adapter("http://202.117.144.205/")
         transport = getattr(adapter, "transport", None)

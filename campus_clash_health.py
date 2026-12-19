@@ -368,13 +368,21 @@ def probe_via_proxy(session_factory: Any,
             if first_error is None:
                 first_error = PROXY_ERROR_CONNECTION
             continue
-        status_code = getattr(resp, "status_code", 0) or 0
-        redirected = _response_redirected(resp)
-        if bare_url:
-            ok = status_code == 200
-        else:
-            ok = probe_matches(spec, status_code, _response_body(resp),
-                               redirected=redirected)
+        try:
+            status_code = getattr(resp, "status_code", 0) or 0
+            redirected = _response_redirected(resp)
+            if bare_url:
+                ok = status_code == 200
+            else:
+                ok = probe_matches(spec, status_code, _response_body(resp),
+                                   redirected=redirected)
+        finally:
+            close = getattr(resp, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - 关闭失败不影响探测结论
+                    pass
         if ok:
             return done(True, None)
         if first_error is None:

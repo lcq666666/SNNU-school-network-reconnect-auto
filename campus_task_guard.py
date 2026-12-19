@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import re
 import subprocess
@@ -30,6 +31,8 @@ GUARD_POLL_SECONDS = 15.0
 GUARD_STALE_SECONDS = 45.0
 GUARD_RESTART_LIMIT = 3
 GUARD_RESTART_WINDOW = 600.0
+BOOT_EPOCH_TOLERANCE_SECONDS = 15.0
+HEARTBEAT_FUTURE_SKEW_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -54,11 +57,16 @@ def _system_uptime_seconds() -> float:
     return max(0.0, float(time.monotonic()))
 
 
+def current_boot_epoch() -> float:
+    """Return the calculated wall-clock boot epoch in seconds."""
+    return time.time() - _system_uptime_seconds()
+
+
 def current_boot_id() -> int:
     """Return a process-independent marker that changes after Windows reboot."""
     # Process start times differ by milliseconds, so use a minute bucket of
     # the calculated boot epoch rather than the current monotonic tick.
-    return int((time.time() - _system_uptime_seconds()) // 60)
+    return int(current_boot_epoch() // 60)
 
 
 def write_heartbeat(path: Path | None = None, *, active: bool = True,
@@ -72,11 +80,18 @@ def write_heartbeat(path: Path | None = None, *, active: bool = True,
         "pid": int(pid if pid is not None else os.getpid()),
         "version": str(version or ""),
         "updated_at": float(time.time() if now is None else now),
-        "boot_id": int(current_boot_id() if boot_id is None else boot_id),
     }
+    if boot_id is None:
+        epoch = current_boot_epoch()
+        record["boot_id"] = int(epoch // 60)
+        record["boot_epoch"] = epoch
+    else:
+        record["boot_id"] = int(boot_id)
     if os.name == "nt" and pid is None and getattr(sys, "frozen", False):
         kernel = _process_kernel()
-        record["process_created"] = _process_created(kernel, kernel.GetCurrentProcess())
+        created = _process_created(kernel, kernel.GetCurrentProcess())
+        if created is not None:
+            record["process_created"] = created
     atomic_json(target, record)
 
 
@@ -93,8 +108,14 @@ def heartbeat_age(record: Mapping[str, object], *, now: float | None = None) -> 
     stamp = record.get("updated_at")
     if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
         return None
+    stamp_f = float(stamp)
     current = time.time() if now is None else float(now)
-    return max(0.0, current - float(stamp))
+    if not math.isfinite(stamp_f) or not math.isfinite(current):
+        return None
+    delta = current - stamp_f
+    if not math.isfinite(delta) or delta < -HEARTBEAT_FUTURE_SKEW_SECONDS:
+        return None
+    return max(0.0, delta)
 
 
 def build_main_command(executable: Path | None = None, *, frozen: bool | None = None,
@@ -208,17 +229,37 @@ class GuardSupervisor:
         self.stale_after = float(stale_after)
         self.max_restarts = int(max_restarts)
         self.restart_window = float(restart_window)
-        self.boot_id = int(current_boot_id() if boot_id is None else boot_id)
+        if boot_id is None:
+            self.boot_epoch: float | None = current_boot_epoch()
+            self.boot_id = int(self.boot_epoch // 60)
+        else:
+            self.boot_epoch = None
+            self.boot_id = int(boot_id)
         self.retire = retire
         self.log = log or (lambda message: None)
         self.restarts: list[float] = []
+
+    def _same_boot(self, record: Mapping[str, object]) -> bool:
+        stopped_boot = record.get("boot_id")
+        if stopped_boot is None:
+            return True
+        if isinstance(stopped_boot, bool) or not isinstance(stopped_boot, int):
+            return False
+        if stopped_boot == self.boot_id:
+            return True
+        stopped_epoch = record.get("boot_epoch")
+        if (self.boot_epoch is not None and not isinstance(stopped_epoch, bool)
+                and isinstance(stopped_epoch, (int, float))
+                and math.isfinite(float(stopped_epoch))):
+            # Tolerate small NTP clock steps that cross a 60-second bucket boundary.
+            return abs(float(stopped_epoch) - self.boot_epoch) <= BOOT_EPOCH_TOLERANCE_SECONDS
+        return False
 
     def check_once(self) -> GuardStatus:
         now = self.clock()
         record = read_heartbeat(self.heartbeat)
         age = heartbeat_age(record, now=now)
-        stopped_boot = record.get("boot_id")
-        same_boot = stopped_boot is None or stopped_boot == self.boot_id
+        same_boot = self._same_boot(record)
         if record.get("active") is False and age is not None and same_boot:
             return GuardStatus(True, "stopped", "主程序由用户正常退出")
         if same_boot and record.get("active") is True and age is not None and age <= self.stale_after:
@@ -288,19 +329,24 @@ def _retire_previous(record, executable, heartbeat):
     try:
         if kernel.WaitForSingleObject(handle, 0) == 0:
             return True
-        if type(created) is not int:
+        if type(created) is int:
+            actual_created = _process_created(kernel, handle)
+            if actual_created is None:
+                return False
+            if actual_created != created:
+                return True  # heartbeat is for a PID that has since been reused
+        elif created is not None:
             return False
-        actual_created = _process_created(kernel, handle)
-        if actual_created is None:
-            return False
-        if actual_created != created:
-            return True  # heartbeat is for a PID that has since been reused
         name = ctypes.create_unicode_buffer(32768)
         size = wintypes.DWORD(len(name))
         if not kernel.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(size)):
             return False
         if os.path.normcase(name.value) != os.path.normcase(executable):
-            return False
+            return created is None  # missing process_created: treat mismatched image as PID reuse
+        if created is None:
+            age = heartbeat_age(record)
+            if age is None or age <= GUARD_STALE_SECONDS:
+                return False
         if read_heartbeat(heartbeat) != record:
             return False
         kernel.TerminateProcess(handle, 1)

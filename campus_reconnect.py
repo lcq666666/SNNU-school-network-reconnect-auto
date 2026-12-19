@@ -62,7 +62,7 @@ from campus_core import (E_AUTH_DEVICE_LIMIT, E_AUTH_REJECTED, E_PORTAL_STRUCTUR
                          RepairOptions, RepairResult, LoginOutcome,
                          SingleInstanceResult, StatusPageResult, TimerTable, __version__,
                          check_redirect_target, classify_network,
-                         extract_error_hint, normalize_account,
+                         extract_error_hint, format_login_account, normalize_account,
                          parse_status_page, probe_matches,
                          repair_service, resolve_url)
 from campus_failover import (FailoverMode, FailoverPolicy,
@@ -132,18 +132,122 @@ IP_TCP_PROBE: Callable[[str, int, float], bool] = tcp_probe
 IP_TCP_PROBE_BOUND: Callable[[str, int, float, Optional[str]], bool] = tcp_probe_bound
 
 
-def _prefer_ipv4() -> None:
-    """让 requests/urllib3 只解析 IPv4（F75-13①）。
+def _create_ipv4_connection(address, timeout=None, source_address=None,
+                            socket_options=None):
+    host, port = address
+    if isinstance(host, str) and host.startswith("["):
+        host = host.strip("[]")
+    from urllib3.exceptions import LocationParseError
+    from urllib3.util.timeout import _DEFAULT_TIMEOUT
+    try:
+        host.encode("idna")
+    except UnicodeError:
+        raise LocationParseError("'%s', label empty or too long" % host) from None
+    err = None
+    for af, socktype, proto, _canonname, sa in socket.getaddrinfo(
+            host, port, socket.AF_INET, socket.SOCK_STREAM):
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            for opt in (socket_options or ()):
+                sock.setsockopt(*opt)
+            if timeout is not _DEFAULT_TIMEOUT and timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sa)
+            return sock
+        except OSError as exc:
+            err = exc
+            if sock is not None:
+                sock.close()
+    if err is not None:
+        raise err
+    raise OSError("getaddrinfo returns an empty list")
+
+
+def _build_ipv4_adapter():
+    from requests.adapters import HTTPAdapter
+    from urllib3.connection import HTTPConnection, HTTPSConnection
+    from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+    from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
+    from urllib3.poolmanager import PoolManager
+    try:
+        from urllib3.exceptions import NameResolutionError
+    except ImportError:  # pragma: no cover - urllib3 1.x
+        NameResolutionError = None
+
+    class _IPv4NewConnMixin:
+        def _new_conn(self):
+            dns_host = getattr(self, "_dns_host", self.host)
+            try:
+                sock = _create_ipv4_connection(
+                    (dns_host, self.port),
+                    self.timeout,
+                    source_address=self.source_address,
+                    socket_options=self.socket_options,
+                )
+            except socket.gaierror as exc:
+                if NameResolutionError is not None:
+                    raise NameResolutionError(self.host, self, exc) from exc
+                raise NewConnectionError(
+                    self, "Failed to establish a new connection: %s" % exc) from exc
+            except socket.timeout as exc:
+                raise ConnectTimeoutError(
+                    self,
+                    "Connection to %s timed out. (connect timeout=%s)" % (
+                        self.host, self.timeout),
+                ) from exc
+            except OSError as exc:
+                raise NewConnectionError(
+                    self, "Failed to establish a new connection: %s" % exc) from exc
+            sys.audit("http.client.connect", self, self.host, self.port)
+            return sock
+
+    class _IPv4HTTPConnection(_IPv4NewConnMixin, HTTPConnection):
+        pass
+
+    class _IPv4HTTPSConnection(_IPv4NewConnMixin, HTTPSConnection):
+        pass
+
+    class _IPv4HTTPConnectionPool(HTTPConnectionPool):
+        ConnectionCls = _IPv4HTTPConnection
+
+    class _IPv4HTTPSConnectionPool(HTTPSConnectionPool):
+        ConnectionCls = _IPv4HTTPSConnection
+
+    class _IPv4PoolManager(PoolManager):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.pool_classes_by_scheme = dict(self.pool_classes_by_scheme)
+            self.pool_classes_by_scheme["http"] = _IPv4HTTPConnectionPool
+            self.pool_classes_by_scheme["https"] = _IPv4HTTPSConnectionPool
+
+    class _IPv4HTTPAdapter(HTTPAdapter):
+        def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+            self.poolmanager = _IPv4PoolManager(
+                num_pools=connections, maxsize=maxsize,
+                block=block, **pool_kwargs)
+
+    return _IPv4HTTPAdapter()
+
+
+def _prefer_ipv4(session: Optional[requests.Session] = None) -> None:
+    """让指定 campus 会话只解析 IPv4（F75-13①），不修改进程全局 urllib3 状态。
 
     见上文 ``IP_PROBE_TIMEOUT`` 的真机取证：本机公网 IPv6 为黑洞，DNS 一旦返回 AAAA
     就会先撞黑洞再回退（单点 3.25s；紧循环复现 5.12s 超时）。公网连通性语义本就是 IPv4
-    （``DEFAULT_TCP_TARGETS`` 为 IPv4 字面量，Portal 目标亦为 IPv4），故探测会话统一只解析 A 记录。
+    （``DEFAULT_TCP_TARGETS`` 为 IPv4 字面量，Portal 目标亦为 IPv4），故仅在本会话挂载
+    IPv4-only 的 HTTPAdapter。
     """
+    if session is None:
+        return
     try:
-        from urllib3.util import connection as urllib3_connection
+        adapter = _build_ipv4_adapter()
     except ImportError:  # pragma: no cover - urllib3 是 requests 的硬依赖
         return
-    urllib3_connection.allowed_gai_family = lambda: socket.AF_INET
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
 
 
 def setup_logging(verbose: bool, *, guard: bool = False) -> logging.Logger:
@@ -212,17 +316,46 @@ def direct_session() -> requests.Session:
     session = DeadlineSession()
     session.trust_env = False
     session.headers.update({"User-Agent": UA, "Cache-Control": "no-cache"})
-    _prefer_ipv4()
+    _prefer_ipv4(session)
     return session
+
+
+def _read_bounded_bytes(resp: requests.Response, limit: int) -> bytes:
+    iter_content = getattr(resp, "iter_content", None)
+    if callable(iter_content) and not getattr(iter_content, "_mock_name", None):
+        chunks: List[bytes] = []
+        total = 0
+        chunk_size = min(8192, limit) if limit else 8192
+        for chunk in iter_content(chunk_size=chunk_size):
+            if not chunk:
+                continue
+            if isinstance(chunk, str):
+                chunk = chunk.encode(getattr(resp, "encoding", None) or "utf-8",
+                                     errors="replace")
+            if limit:
+                need = limit - total
+                chunks.append(chunk[:need])
+                total += min(len(chunk), need)
+                if total >= limit:
+                    break
+            else:
+                chunks.append(chunk)
+        return b"".join(chunks)
+    raw_stream = getattr(resp, "raw", None)
+    read = getattr(raw_stream, "read", None) if raw_stream is not None else None
+    if callable(read) and not getattr(read, "_mock_name", None):
+        data = read(limit) if limit else read()
+        raw = bytes(data or b"")
+        return raw[:limit] if limit else raw
+    raw = resp.content
+    return raw[:limit] if limit and len(raw) > limit else raw
 
 
 def decode_body(resp: requests.Response, limit: int = MAX_BODY_BYTES,
                 strict: bool = False) -> Optional[str]:
     """解码响应正文；``limit`` 限制读取字节数（F16）；``strict=True`` 时无法
     解码返回 ``None``（供「解码失败 ⇒ 结构未知」路径使用，F06）。"""
-    raw = resp.content
-    if limit and len(raw) > limit:
-        raw = raw[:limit]
+    raw = _read_bounded_bytes(resp, limit)
     for enc in ("utf-8", "gb18030"):
         try:
             return raw.decode(enc)
@@ -240,7 +373,8 @@ def probe_online(session: requests.Session, probes=None) -> List[ProbeResult]:
     for spec in specs:
         start = time.monotonic()
         try:
-            resp = session.get(spec.url, timeout=(2.5, 4), allow_redirects=False)
+            resp = session.get(spec.url, timeout=(2.5, 4), allow_redirects=False,
+                               stream=True)
         except requests.exceptions.Timeout:
             results.append(ProbeResult(False, spec.url, error="timeout",
                                        elapsed=time.monotonic() - start))
@@ -249,10 +383,14 @@ def probe_online(session: requests.Session, probes=None) -> List[ProbeResult]:
             results.append(ProbeResult(False, spec.url, error=_error_kind(exc),
                                        elapsed=time.monotonic() - start))
             continue
-        body = decode_body(resp) or ""
-        redirected = resp.status_code in (301, 302, 303, 307, 308)
-        ok = probe_matches(spec, resp.status_code, body, redirected=redirected)
-        results.append(ProbeResult(ok, spec.url, status_code=resp.status_code,
+        try:
+            body = decode_body(resp) or ""
+            status_code = resp.status_code
+        finally:
+            _close_quietly(resp)
+        redirected = status_code in (301, 302, 303, 307, 308)
+        ok = probe_matches(spec, status_code, body, redirected=redirected)
+        results.append(ProbeResult(ok, spec.url, status_code=status_code,
                                    elapsed=time.monotonic() - start,
                                    redirected=redirected))
     return results
@@ -343,7 +481,7 @@ def verify_site(session: requests.Session, spec: ProbeSpec,
     """
     start = time.monotonic()
     try:
-        resp = session.get(spec.url, timeout=timeout, allow_redirects=True)
+        resp = session.get(spec.url, timeout=timeout, allow_redirects=True, stream=True)
     except requests.exceptions.Timeout:
         return ProbeResult(False, spec.url, error="timeout",
                            elapsed=time.monotonic() - start)
@@ -353,9 +491,13 @@ def verify_site(session: requests.Session, spec: ProbeSpec,
     except Exception as exc:  # 非 requests 异常（含假件实现缺陷）：只算该站失败
         return ProbeResult(False, spec.url, error=type(exc).__name__,
                            elapsed=time.monotonic() - start)
-    body = decode_body(resp) or ""
-    ok = probe_matches(spec, resp.status_code, body, redirected=False)
-    return ProbeResult(ok, spec.url, status_code=resp.status_code,
+    try:
+        body = decode_body(resp) or ""
+        status_code = resp.status_code
+    finally:
+        _close_quietly(resp)
+    ok = probe_matches(spec, status_code, body, redirected=False)
+    return ProbeResult(ok, spec.url, status_code=status_code,
                        elapsed=time.monotonic() - start)
 
 
@@ -616,7 +758,7 @@ def _scoped_site_probe(session: Any, spec: ProbeSpec,
     """
     start = time.monotonic()
     try:
-        resp = session.get(spec.url, timeout=timeout, allow_redirects=True)
+        resp = session.get(spec.url, timeout=timeout, allow_redirects=True, stream=True)
     except requests.exceptions.Timeout:
         return ProbeResult(False, spec.url, error="timeout",
                            elapsed=time.monotonic() - start), False
@@ -626,11 +768,15 @@ def _scoped_site_probe(session: Any, spec: ProbeSpec,
     except Exception as exc:  # 非 requests 异常（含假件实现缺陷）：只算该站失败
         return ProbeResult(False, spec.url, error=type(exc).__name__,
                            elapsed=time.monotonic() - start), False
-    body = decode_body(resp) or ""
-    final_url = str(getattr(resp, "url", "") or "")
-    ok = probe_matches(spec, resp.status_code, body, redirected=False)
+    try:
+        body = decode_body(resp) or ""
+        final_url = str(getattr(resp, "url", "") or "")
+        status_code = resp.status_code
+    finally:
+        _close_quietly(resp)
+    ok = probe_matches(spec, status_code, body, redirected=False)
     portal = bool(not ok and _captive_portal_hit(final_url, body))
-    return ProbeResult(ok, spec.url, status_code=resp.status_code,
+    return ProbeResult(ok, spec.url, status_code=status_code,
                        elapsed=time.monotonic() - start), portal
 
 
@@ -1036,7 +1182,10 @@ def wifi_renew(interface: Optional[str], log: logging.Logger,
     the radio association and any existing Portal session.
     """
     name = (interface or "").strip()
-    args = ["ipconfig", "/renew"] + ([name] if name else [])
+    if not name:
+        log.warning("DHCP 续租未指定接口名，已拒绝执行全局续租。")
+        return False
+    args = ["ipconfig", "/renew", name]
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     from campus_recovery_deadline import operation_timeout
 
@@ -1158,6 +1307,12 @@ def read_proxy_settings() -> dict:
         return {}
 
 
+def _bypass_entry_matches(entry: str, host: str) -> bool:
+    e = entry.strip().lower()
+    h = host.strip().lower()
+    return e == h or e == h + ":*"
+
+
 def fix_bypass(log: logging.Logger) -> bool:
     """把 Portal 地址追加到系统代理绕过列表(立即生效)。
 
@@ -1168,7 +1323,7 @@ def fix_bypass(log: logging.Logger) -> bool:
     current = settings.get("bypass") or ""
     entries = [e.strip() for e in current.split(";") if e.strip()]
     missing = [h for h in BYPASS_HOSTS if not any(
-        e.lower() == h.lower() or e.lower() == h.lower() + ":*" for e in entries)]
+        _bypass_entry_matches(e, h) for e in entries)]
     if not missing:
         log.info("系统代理绕过列表已包含 %s，无需修改", ", ".join(BYPASS_HOSTS))
         return True
@@ -1179,6 +1334,14 @@ def fix_bypass(log: logging.Logger) -> bool:
                             winreg.KEY_SET_VALUE) as key:
             winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, new_value)
         log.info("已写入系统代理绕过列表，新增: %s", ", ".join(missing))
+        try:
+            from campus_windows import default_refresh
+            refreshed = bool(default_refresh())
+        except Exception as exc:
+            refreshed = False
+            log.warning("刷新系统代理设置异常: %s", type(exc).__name__)
+        if not refreshed:
+            log.warning("系统代理绕过列表已写入注册表，但通知系统刷新未成功")
         log.warning("提示: Clash Verge 切换系统代理开关时可能重写此列表; "
                     "永久生效请在 Verge 设置中同样添加这些地址(见 README 第 1 步)")
         return True
@@ -1344,12 +1507,22 @@ def portal_login_detailed(session: requests.Session, account: str, password: str
     # 2) 只读预检：已有会话且就是本账号 → 不 POST、不声称验证了新密码
     #    （F75-12：状态页显示 `学号@运营商`、提交为纯学号，须按规范化账号比较）
     pre = read_status_page(session, port, log)
-    if not force_login and pre is not None and getattr(pre, "status", None) is PortalStatus.ONLINE \
-            and normalize_account(getattr(pre, "account", None)) \
-            and normalize_account(getattr(pre, "account", None)) \
-            == normalize_account(account):
-        return LoginOutcome(True, "Portal 显示该账号已在线（复用已有会话，未验证新凭据）",
-                            status=PortalStatus.ONLINE, already_authenticated=True)
+    if not force_login and pre is not None:
+        pre_status = getattr(pre, "status", None)
+        if (pre_status is PortalStatus.ONLINE
+                and normalize_account(getattr(pre, "account", None))
+                and normalize_account(getattr(pre, "account", None))
+                == normalize_account(account)):
+            return LoginOutcome(True, "Portal 显示该账号已在线（复用已有会话，未验证新凭据）",
+                                status=PortalStatus.ONLINE, already_authenticated=True)
+        if pre_status is PortalStatus.NEEDS_USER:
+            return LoginOutcome(
+                False,
+                getattr(pre, "detail", "") or "Portal 状态页需要人工处理",
+                status=PortalStatus.NEEDS_USER,
+                error_code=getattr(pre, "error_code", None) or E_PORTAL_STRUCTURE_UNKNOWN,
+                no_login_sent=True,
+            )
 
     # 3) 提交认证（禁止自动重定向）
     payload = {"sourceurl": "null", "account": account, "password": password,
@@ -1633,6 +1806,7 @@ def _snnu_ops(session: requests.Session, observer: Any, log: logging.Logger,
             source_ip = None
         probe = _bound_tcp_probe(source_ip)
         adapters = replace(_cli_adapters(),
+                           wifi_state=lambda: wifi_state(interface),
                            probe_online=lambda sess: internet_ok(sess, tcp_probe=probe))
         return repair_service(bound_session, options, time.monotonic,
                               adapters, get_credentials, log=log)
@@ -1964,8 +2138,11 @@ def route(session: requests.Session, args: argparse.Namespace,
              eth.if_index if eth is not None else None,
              wifi.if_index if wifi is not None else None)
 
-    # --recover 用无冷却、无授权的卫士（恢复是安全动作，不受授权门禁约束）。
+    # --recover 用无冷却、无授权的卫士（恢复是安全动作，不受授权门禁约束），但仍须单实例互斥。
     if args.recover:
+        if not ensure_single_instance(log):
+            log.error("已有实例在运行：拒绝并发路由恢复。")
+            return 1
         guard = _build_route_guard(observer, runner, eth, wifi, args, log)
         recovered = guard.recover()
         if recovered is None:
@@ -2066,8 +2243,9 @@ def status(session: requests.Session, args: argparse.Namespace) -> None:
         enabled = proxy.get("enable")
         print("系统代理      : %s（%s）" % ("开启" if enabled else "关闭", proxy.get("server") or "-"))
         bypass = proxy.get("bypass") or ""
-        entries = [e.strip().lower() for e in bypass.split(";") if e.strip()]
-        missing = [h for h in BYPASS_HOSTS if h not in entries]
+        entries = [e.strip() for e in bypass.split(";") if e.strip()]
+        missing = [h for h in BYPASS_HOSTS if not any(
+            _bypass_entry_matches(e, h) for e in entries)]
         if missing:
             print("代理绕过列表  : 未包含 %s  <-- Edge 将无法直接打开登录页，"
                   "请执行 fix-bypass 或在 Clash Verge 中添加" % ", ".join(missing))
@@ -2130,10 +2308,7 @@ def dry_run(session: requests.Session, args: argparse.Namespace,
     print("凭据已保存   : %s" % ("是" if creds else "否（先执行 configure）"))
     if creds:
         account, _ = creds
-        if args.account_format == "isp" and args.yys:
-            sent = "%s@%s" % (account, args.yys)
-        else:
-            sent = account
+        sent = format_login_account(account, args.account_format, args.yys)
         payload = {"sourceurl": "null", "account": _mask_account(sent),
                    "password": "***已隐藏***", "yys": args.yys, "issave": ""}
         print("将提交的载荷 : %s" % payload)

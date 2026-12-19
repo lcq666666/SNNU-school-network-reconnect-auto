@@ -136,7 +136,7 @@ def stage_install_manifest(manifest: Path) -> None:
         raise RuntimeError("安装包版本信息与发布元数据不一致")
 
 
-def build_installer() -> int:
+def build_installer(require_installer: bool = False) -> int:
     """Build the standard installer when Inno Setup is available.
 
     Local source builds may not have ISCC installed; Windows release CI
@@ -150,6 +150,9 @@ def build_installer() -> int:
         print("安装包构建失败：", exc)
         return 1
     if installer is None:
+        if require_installer:
+            print("未找到 ISCC.exe，当前构建要求必须生成安装包。")
+            return 1
         print("未找到 ISCC.exe，跳过本机构建安装包")
         return 0
     if not installer.is_file():
@@ -168,6 +171,8 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="CampusReconnect 受控构建")
     parser.add_argument("--skip-checks", action="store_true",
                         help="跳过测试与 ruff（CI 中单独执行时使用）")
+    parser.add_argument("--require-installer", action="store_true",
+                        help="缺少 ISCC.exe 时视为构建失败（发布 CI 使用）")
     args = parser.parse_args(argv)
 
     if not args.skip_checks:
@@ -191,12 +196,12 @@ def main(argv=None) -> int:
     if not ONEDIR_EXE.is_file():
         print("目录式安装包构建未生成：", ONEDIR_EXE)
         return 1
+    manifest = write_manifest()
+    stage_install_manifest(manifest)
     code = check_packaged_startup(ONEDIR_EXE)
     if code != 0:
         return code
-    manifest = write_manifest()
-    stage_install_manifest(manifest)
-    code = build_installer()
+    code = build_installer(require_installer=args.require_installer)
     if code != 0:
         return code
     return 0
