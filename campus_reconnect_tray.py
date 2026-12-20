@@ -6561,15 +6561,19 @@ def _startup_check(report: Path) -> int:
         if getattr(sys, "frozen", False):
             import io
             from PIL import Image, ImageDraw, ImageFont
-            from campus_captcha import recognize_digits
+            from campus_captcha import _ocr_extension_command, recognize_digits
             sample = Image.new("RGB", (130, 50), "white")
             font = ImageFont.truetype(str(Path(os.environ.get("WINDIR", "C:/Windows"))
                                           / "Fonts" / "arial.ttf"), 38)
             ImageDraw.Draw(sample).text((10, 2), "1234", font=font, fill="black")
             buffer = io.BytesIO()
             sample.save(buffer, format="PNG")
-            if recognize_digits(buffer.getvalue()) != "1234":
-                raise RuntimeError("Packaged OCR self-check failed")
+            # OCR is an on-demand extension. Do not download it during a
+            # startup check. If it is already installed, verify it. Otherwise
+            # the first real CAPTCHA will perform the verified download.
+            if _ocr_extension_command() is not None:
+                if recognize_digits(buffer.getvalue()) != "1234":
+                    raise RuntimeError("Packaged OCR self-check failed")
         app = TrayApp(logging.getLogger("campus.startup_check"), config=DEFAULT_CONFIG)
         # 发布包必须能打开 Qt 主窗口；不走可能掩盖打包错误的 Tk 回退路径。
         # 只构造窗口验证 Qt 插件与四页渲染，不读凭据、不启动监测。
