@@ -1,7 +1,13 @@
 """Local numeric-image recognition and same-session Portal form submission."""
 from __future__ import annotations
 
+import base64
+import json
+import os
+from pathlib import Path
 import re
+import subprocess
+import sys
 import threading
 from collections import Counter
 import io
@@ -114,6 +120,38 @@ def _png_bytes(image):
     return output.getvalue()
 
 
+def _ocr_extension_command():
+    """Return an explicitly installed OCR helper, without shell expansion."""
+    configured = os.environ.get("CAMPUSRECONNECT_OCR_HELPER", "").strip()
+    candidates = [Path(configured)] if configured else []
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).with_name("CampusReconnectOCR.exe"))
+    for path in candidates:
+        if path.is_file() and path.suffix.casefold() == ".exe":
+            return [str(path)]
+    return None
+
+
+def _recognize_with_extension(image):
+    command = _ocr_extension_command()
+    if command is None:
+        return None
+    request = json.dumps({"image_b64": base64.b64encode(image).decode("ascii")})
+    try:
+        result = subprocess.run(command, input=request, text=True, capture_output=True,
+                                timeout=8, check=False, shell=False,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        payload = json.loads(result.stdout)
+    except (TypeError, ValueError):
+        return None
+    return _valid_code(payload.get("code")) if isinstance(payload, dict) else None
+
+
 def recognize_digits(image):
     """Recognize a four-digit challenge using bounded local consensus.
 
@@ -121,6 +159,9 @@ def recognize_digits(image):
     images; when preprocessing produces multiple valid results, the most
     frequent result wins and ties fail closed instead of submitting a guess.
     """
+    extension = _recognize_with_extension(image)
+    if extension is not None:
+        return extension
     global _OCR
     if not image or len(image) > 1024 * 1024:
         raise ValueError("验证码图片大小异常")
