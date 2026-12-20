@@ -88,4 +88,6 @@ jobs:
             dist/CampusReconnect.exe.sha256 \
             dist/CampusReconnectSetup.exe \
             dist/CampusReconnectSetup.exe.sha256 \
+            dist/CampusReconnectOCR.exe \
+            dist/CampusReconnectOCR.exe.sha256 \
             dist/build_info.json

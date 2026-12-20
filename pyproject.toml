@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "snnu-campus-reconnect"
 #: 与 campus_core.__version__ 保持一致（由 tests/unit/test_f22_build.py 校验）。
-version = "0.13.7"
+version = "0.13.8"
 description = "陕西师范大学校园网自动重连助手（CLI + 托盘），Windows 10/11 x64"
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
@@ -23,12 +23,12 @@ classifiers = [
 # ---- 运行依赖（CLI 核心；与 requirements.txt 对齐）----
 dependencies = [
     "PyYAML>=6.0.3,<7",
-    "ddddocr==1.5.6",
     "requests>=2.31,<3",
     "keyring>=24,<26",
 ]
 
 [project.optional-dependencies]
+ocr = ["ddddocr==1.5.6"]
 # 托盘附加依赖（tkinter 为官方 Python 自带，不在此列）
 tray = [
     "pystray>=0.19,<0.20",

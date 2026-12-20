@@ -38,8 +38,9 @@ datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('pystray')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
-tmp_ret = collect_all('ddddocr')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+if os.environ.get("CAMPUSRECONNECT_WITH_OCR") == "1":
+    tmp_ret = collect_all('ddddocr')
+    datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 datas, binaries = filter_optional_assets(datas, binaries)
 
 
@@ -61,6 +62,9 @@ a = Analysis(
         'PySide6.QtSerialPort', 'PySide6.QtSql', 'PySide6.QtTest',
         'PySide6.QtWebChannel', 'PySide6.QtWebEngineCore',
         'PySide6.QtWebEngineWidgets', 'PySide6.QtWebSockets',
+        # OCR is a separate on-demand executable. Do not pull its native stack
+        # into the network assistant.
+        'ddddocr', 'onnxruntime', 'cv2', 'numpy',
     ],
     noarchive=False,
     optimize=0,

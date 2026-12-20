@@ -171,7 +171,7 @@ class CampusMainWindow(QMainWindow):
         *,
         persist_theme: Callable[[str], bool] = save_theme,
         hour_provider: Callable[[], int] = lambda: datetime.now().hour,
-        version: str = "0.13.7",
+        version: str = "0.13.8",
         backup_entries=None,
         saved_wifi_candidates=None,
         config=None,

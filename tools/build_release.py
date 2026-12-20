@@ -34,6 +34,7 @@ from tools import build_info  # noqa: E402
 
 DIST_DIR = PROJECT_ROOT / "dist"
 EXE_NAME = "CampusReconnect.exe"
+OCR_EXE_NAME = "CampusReconnectOCR.exe"
 ONEDIR_DIST_DIR = PROJECT_ROOT / "build" / "onedir-dist"
 ONEDIR_EXE = ONEDIR_DIST_DIR / "CampusReconnect" / EXE_NAME
 
@@ -93,6 +94,29 @@ def run_pyinstaller(onedir: bool = False) -> int:
     return _run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
                  "--distpath", str(output), "--workpath", str(work), str(spec)],
                 env=environment)
+
+
+def build_ocr_extension() -> int:
+    """Build the optional OCR helper separately from the main program."""
+    output = DIST_DIR
+    work = PROJECT_ROOT / "build" / "pyinstaller-ocr-extension"
+    spec = PROJECT_ROOT / "CampusReconnectOCR.spec"
+    return _run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
+                 "--distpath", str(output), "--workpath", str(work), str(spec)],
+                env=os.environ.copy())
+
+
+def write_ocr_manifest() -> int:
+    helper = DIST_DIR / OCR_EXE_NAME
+    if not helper.is_file():
+        print("OCR 扩展构建未生成：", helper)
+        return 1
+    digest = _sha256(helper)
+    (DIST_DIR / (OCR_EXE_NAME + ".sha256")).write_text(
+        "%s  %s\nsize=%d\n" % (digest, helper.name, helper.stat().st_size),
+        encoding="utf-8")
+    print("OCR 扩展 SHA256 %s" % digest)
+    return 0
 
 
 def check_packaged_startup(executable: Path | None = None) -> int:
@@ -196,6 +220,12 @@ def main(argv=None) -> int:
     if not ONEDIR_EXE.is_file():
         print("目录式安装包构建未生成：", ONEDIR_EXE)
         return 1
+    code = build_ocr_extension()
+    if code != 0:
+        return code
+    code = write_ocr_manifest()
+    if code != 0:
+        return code
     manifest = write_manifest()
     stage_install_manifest(manifest)
     code = check_packaged_startup(ONEDIR_EXE)

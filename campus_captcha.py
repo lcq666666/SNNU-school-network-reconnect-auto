@@ -126,6 +126,11 @@ def _ocr_extension_command():
     candidates = [Path(configured)] if configured else []
     if getattr(sys, "frozen", False):
         candidates.append(Path(sys.executable).with_name("CampusReconnectOCR.exe"))
+        if not candidates[-1].is_file():
+            from campus_ocr_manager import ensure_helper
+            downloaded = ensure_helper()
+            if downloaded is not None:
+                candidates.append(downloaded)
     for path in candidates:
         if path.is_file() and path.suffix.casefold() == ".exe":
             return [str(path)]
