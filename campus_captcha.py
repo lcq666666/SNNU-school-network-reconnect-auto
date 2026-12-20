@@ -120,13 +120,13 @@ def _png_bytes(image):
     return output.getvalue()
 
 
-def _ocr_extension_command():
+def _ocr_extension_command(*, download=True):
     """Return an explicitly installed OCR helper, without shell expansion."""
     configured = os.environ.get("CAMPUSRECONNECT_OCR_HELPER", "").strip()
     candidates = [Path(configured)] if configured else []
     if getattr(sys, "frozen", False):
         candidates.append(Path(sys.executable).with_name("CampusReconnectOCR.exe"))
-        if not candidates[-1].is_file():
+        if download and not candidates[-1].is_file():
             from campus_ocr_manager import ensure_helper
             downloaded = ensure_helper()
             if downloaded is not None:
@@ -172,7 +172,10 @@ def recognize_digits(image):
         raise ValueError("验证码图片大小异常")
     with _OCR_LOCK:
         if _OCR is None:
-            import ddddocr
+            try:
+                import ddddocr
+            except ImportError as exc:
+                raise ValueError("OCR 扩展尚未安装或下载失败") from exc
             _OCR = ddddocr.DdddOcr(show_ad=False, use_gpu=False)
         candidates = []
         for variant in _image_variants(image):
