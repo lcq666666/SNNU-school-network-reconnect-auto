@@ -155,13 +155,13 @@ _COMMANDS: Dict[str, str] = {
         REMOTE_CLIENT_PATTERN + "' } | Select-Object Id,ProcessName,Path | "
         "ConvertTo-Json -Depth 2 -Compress"),
     "remote_tcp": (
-        "Get-NetTCPConnection -OwningProcess {pids} -ErrorAction "
-        "SilentlyContinue | Select-Object LocalAddress,LocalPort,"
+        "Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.OwningProcess -in @({pids}) } | "
+        "Select-Object LocalAddress,LocalPort,"
         "RemoteAddress,RemotePort,State,OwningProcess | ConvertTo-Json "
         "-Depth 2 -Compress"),
     "remote_udp": (
-        "Get-NetUDPEndpoint -OwningProcess {pids} -ErrorAction "
-        "SilentlyContinue | Select-Object LocalAddress,LocalPort,"
+        "Get-NetUDPEndpoint -ErrorAction Stop | Where-Object { $_.OwningProcess -in @({pids}) } | "
+        "Select-Object LocalAddress,LocalPort,"
         "OwningProcess | ConvertTo-Json -Depth 2 -Compress"),
     "sleep_states": "powercfg /a",
     "winlogon": (

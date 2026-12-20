@@ -1726,9 +1726,11 @@ class TrayApp:
             overall = "HEALTHY" if healthy else "RECOVERING"
             if lifeline.last_network is None or (lifeline.last_uu is None and available is not False):
                 overall = "UNKNOWN"
+            uu_detail = getattr(self, "_uu_detail", "") if lifeline.last_network is True else ""
             model = replace(model, overall=overall,
                             mode_label="在线守护",
-                            headline="网络连接正常，正在持续守护" if healthy else "正在检查并恢复网络或 UU 连接",
+                            headline=("网络连接正常，正在持续守护" if healthy else
+                                      "公网正常，UU " + uu_detail if uu_detail else "正在检查并恢复网络或 UU 连接"),
                             pipeline=(StepView("detect", "检查连接", "done" if lifeline.last_network is not None else "active"),
                                       StepView("internet", "保持网络在线", "done" if lifeline.last_network is True else "active"),
                                       StepView("uu", "保持 UU 在线", "disabled" if available is False
@@ -1740,7 +1742,7 @@ class TrayApp:
                                       tone=("unknown" if lifeline.last_uu is None else
                                             "ok" if lifeline.last_uu else "busy"),
                                       last_ok=lifeline.last_uu,
-                                      detail="未检测到 UU，当前仅守护网络" if available is False else ""))
+                                      detail="未检测到 UU，当前仅守护网络" if available is False else uu_detail))
         return model
 
     def ui_state_lines(self) -> List[str]:
@@ -4513,6 +4515,10 @@ class TrayApp:
         with direct_session() as session:
             system_ok, _ = verify_internet(session, timeout=(2, 2), stop_on_failed_gate=True)
         self._uu_verified_path = verified_paths.get(primary.role) if system_ok and primary else None
+        if system_ok and primary is None and set(verified_paths) == {"wifi"}:
+            # A missing Ethernet request can be a stale UI hint. Revalidate
+            # this single candidate against the OS before any wake operation.
+            self._uu_verified_path = verified_paths["wifi"]
         if system_ok and "ethernet" in verified_paths:
             self._standby_paths = (verified_paths["ethernet"], verified_paths.get("wifi"),
                                    failed_paths.get("wifi"))
@@ -4901,15 +4907,27 @@ class TrayApp:
             available = self._uu_available = native.uu_available()
             self._uu_discovery_at = now + (15 if available is None else 60)
         if available is not True:
+            if isinstance(self, TrayApp):
+                policy = self._wake_policy()
+                with policy.lock:
+                    policy.monitor.reset()
+                policy.observe(None, self)
+                self._uu_detail = "进程状态待确认"
             return None
-        connected = native.uu_connected()
-        if isinstance(self, TrayApp):
-            self._wake_policy().observe(connected, self)
+        if not isinstance(self, TrayApp):
+            return native.uu_connected()
+        wake = self._wake_policy()
+        with wake.lock:
+            connected = wake.monitor.refresh(self)
+        wake.observe(connected, self)
         return connected
 
     def _wake_policy(self):
         from campus_uu_watch import Wake
-        return self.__dict__.setdefault("_uu_watch", Wake())
+        from campus_uu_session import SessionMonitor
+        policy = Wake()
+        policy.monitor = SessionMonitor()
+        return self.__dict__.setdefault("_uu_watch", policy)
 
     def _lifeline_tick(self):
         if self._lifeline_busy.is_set() or self._repair_busy.is_set():
@@ -5108,11 +5126,19 @@ class TrayApp:
         def restart_uu_after_network():
             path = getattr(self, "_uu_verified_path", None)
             if path is None or self._uu_available is not True:
+                self.log.info("[UU复核] 未唤起：%s", "无已验证出口" if path is None else "UU 未确认安装")
                 return False
             try:
+                from campus_uu_session import physical_path
+
                 def verify():
-                    return (self._active_role_hint() == path.role and
-                            self._build_path_verifier().verify_gate(path).allows_recovery)
+                    if not physical_path(path):
+                        self.log.info("[UU复核] 物理出口不匹配或网卡信息已变化")
+                        return False
+                    if not self._build_path_verifier().verify_gate(path).allows_recovery:
+                        self.log.info("[UU复核] 绑定接口公网复核失败")
+                        return False
+                    return True
                 return self._wake_policy().attempt(self, verify, sustained=True)
             except Exception as exc:
                 self.log.warning("[UU复核] 数据不可用，保留进程：%s", type(exc).__name__)
@@ -5173,7 +5199,11 @@ class TrayApp:
                         standby.clear()
                 system_ok = self._lifeline.last_network
                 if system_ok is not True:
-                    self._wake_policy().observe(None, self)
+                    policy = self._wake_policy()
+                    with policy.lock:
+                        policy.monitor.reset()
+                    policy.observe(None, self)
+                    self._uu_detail = ""
                 self._last_system_probe = ((system_ok, "三层恢复独立公网校验")
                                            if system_ok is not None else None)
                 uu_absent = getattr(self, "_uu_available", None) is False
@@ -5188,6 +5218,9 @@ class TrayApp:
                     "unsupported": "系统代理自动配置脚本需人工处理",
                 }.get(proxy_state) if system_ok is True else None
                 detail = self._lifeline.detail
+                if (system_ok is True and not uu_absent and self._lifeline.last_uu is None
+                        and getattr(self, "_uu_detail", "")):
+                    detail = "公网正常，UU " + self._uu_detail
                 if proxy_note:
                     detail += "，" + proxy_note
                 self.set_state("online" if healthy else "reconnecting", detail)

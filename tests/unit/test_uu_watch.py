@@ -35,7 +35,7 @@ def setup(monkeypatch):
                           _cancelled=lambda: False, _get_restart_guard=lambda: RestartGuard(0),
                           get_config=lambda: {"remote_restart_enabled": True},
                           _get_remote_app_ops=lambda: ops)
-    monkeypatch.setattr(watch, "evidence", lambda: ({100}, 0, 1, 0, 4))
+    monkeypatch.setattr(watch, "evidence", lambda: ({100}, 0, 1, 0, 1))
     wake.observe(False, app)
     yield app, wake, now, notices, ops
     assert not ops.killed
@@ -56,7 +56,7 @@ def test_long_loss_warns_once_and_rearms_only_on_client_return(setup):
     assert wake.attempt(app, lambda: True, sustained=True)
 
 
-@pytest.mark.parametrize("snapshot", [({100}, 1, 1, 0, 2), ({100}, 0, 2, 0, 0),
+@pytest.mark.parametrize("snapshot", [({100}, 1, 1, 0, 4), ({100}, 1, 1, 0, 2), ({100}, 0, 2, 0, 0),
                                       ({100}, 0, 0, 1, 0), ({101}, 0, 1, 0, 1),
                                       ({100, 101}, 0, 1, 0, 1)])
 def test_final_check_protects_sessions_and_changed_pid(setup, monkeypatch, snapshot):

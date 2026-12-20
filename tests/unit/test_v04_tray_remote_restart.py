@@ -80,6 +80,7 @@ def _attach_fake_restart(app, monkeypatch, **ops_kwargs):
     import campus_remote_app as cra
 
     monkeypatch.setattr(cra, "_SLEEP", lambda seconds: None)
+    app._wake_policy().monitor = None
     return ops
 
 
