@@ -208,7 +208,8 @@ def login_with_captcha(session, page_body, page_url, payload, headers,
         form = captcha_form(page_body, page_url)
     except ValueError:
         return LoginOutcome(False, "无法确认验证码表单结构或地址，需在 Portal 页面处理",
-                            status=PortalStatus.NEEDS_USER, error_code=E_AUTH_CAPTCHA)
+                            status=PortalStatus.NEEDS_USER, error_code=E_AUTH_CAPTCHA,
+                            no_login_sent=True, diagnostic="CAPTCHA_FORM_INVALID")
     if form is None:
         return None
     failure = "Portal 未确认验证码通过"
@@ -265,7 +266,9 @@ def login_with_captcha(session, page_body, page_url, payload, headers,
             if attempt + 1 >= max_attempts:
                 return LoginOutcome(
                     False, "%s（%s），等待重试" % (failure, type(exc).__name__),
-                    status=PortalStatus.NEEDS_USER, error_code=E_AUTH_CAPTCHA)
+                      status=PortalStatus.NEEDS_USER, error_code=E_AUTH_CAPTCHA,
+                      diagnostic=("CAPTCHA_IMAGE_UNAVAILABLE" if "图片" in failure
+                                  else "CAPTCHA_OCR_FAILED"))
             need_refresh = True
 
         if need_refresh:
@@ -281,9 +284,11 @@ def login_with_captcha(session, page_body, page_url, payload, headers,
             except Exception:
                 return LoginOutcome(
                     False, "%s，刷新验证码页面失败" % failure,
-                    status=PortalStatus.NEEDS_USER, error_code=E_AUTH_CAPTCHA)
+                      status=PortalStatus.NEEDS_USER, error_code=E_AUTH_CAPTCHA,
+                      diagnostic="CAPTCHA_PAGE_REFRESH_FAILED")
             if form is None:
                 failure = "刷新后未找到验证码表单"
                 break
     return LoginOutcome(False, "%s，等待冷却重试" % failure,
-                        status=PortalStatus.NEEDS_USER, error_code=E_AUTH_CAPTCHA)
+                        status=PortalStatus.NEEDS_USER, error_code=E_AUTH_CAPTCHA,
+                        diagnostic="CAPTCHA_RETRY_EXHAUSTED")

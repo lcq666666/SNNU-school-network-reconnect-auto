@@ -50,6 +50,7 @@ def test_ambiguous_challenge_never_posts_and_reports_form_issue():
         session, FORM + FORM, BASE + "login.jsp", {"account": "123456"}, {},
         lambda response: (response.text, None))
     assert result.error_code == E_AUTH_CAPTCHA
+    assert result.diagnostic == "CAPTCHA_FORM_INVALID"
     assert "表单" in result.detail
     assert not session.posts()
 

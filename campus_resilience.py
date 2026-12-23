@@ -482,6 +482,9 @@ class RecoveryController:
     def _repair_delay(self, result):
         """Only read-only outcomes get a shorter retry than an actual login."""
         normal = self.policy.repair_retry_delay
+        if (getattr(result, "no_login_sent", False)
+                and str(getattr(result, "error_code", "") or "") == "E_AUTH_CAPTCHA"):
+            return min(normal, self.policy.transient_repair_retry_delay)
         if (not result.no_login_sent or result.needs_user or not result.retryable):
             return normal
         if result.network_ok is True:
@@ -508,6 +511,8 @@ class RecoveryController:
                 delay = self._repair_delay(outcome)
                 detail = "校园 Wi-Fi 独立检查（公网=%s，错误码=%s，下次检查间隔=%g 秒）" % (
                     "通过" if outcome.network_ok else "待复查", outcome.error_code or "无", delay)
+                if getattr(outcome, "diagnostic", None):
+                    detail += "，诊断=%s" % outcome.diagnostic
             else:
                 detail = outcome
             self.detail = detail
@@ -543,6 +548,8 @@ class RecoveryController:
                     self.log("校园网恢复：%s，%g 秒后可重试（公网检测继续）" % (
                         "仅检查，未提交登录" if outcome.no_login_sent else "登录已提交或结果未确认",
                         delay))
+                    if getattr(outcome, "diagnostic", None):
+                        self.log("校园网认证诊断：%s" % outcome.diagnostic)
             else:
                 ok, detail = outcome
             if not ok and self.ops.recheck_degraded:

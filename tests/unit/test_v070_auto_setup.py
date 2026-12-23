@@ -171,6 +171,20 @@ def test_background_setup_serializes_with_recovery_and_backs_off(monkeypatch):
     assert not app._repair_busy.is_set()
 
 
+def test_background_setup_runs_with_lifeline_to_prepare_tun_portal_rules():
+    import campus_reconnect_tray as tray
+    app = tray.TrayApp(logging.getLogger("campus"),
+                       config=dict(tray.DEFAULT_CONFIG, lifeline_enabled=True))
+    calls = []
+    app._automatic_setup_armed = True
+    app._automatic_setup = SimpleNamespace(
+        run=lambda **kwargs: calls.append(kwargs)
+        or SimpleNamespace(message="联网保护已自动配置"))
+    app._automatic_setup_tick()
+    assert calls == [{}]
+    assert not app._repair_busy.is_set()
+
+
 def test_proxy_failures_never_restart_or_open_the_client(monkeypatch):
     import campus_reconnect_tray as tray
     app = tray.TrayApp(logging.getLogger("campus"), config=dict(tray.DEFAULT_CONFIG))

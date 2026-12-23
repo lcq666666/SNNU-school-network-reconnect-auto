@@ -54,7 +54,7 @@ __all__ = [
 # 版本与取值范围
 # --------------------------------------------------------------------------- #
 #: 应用版本（唯一来源；``pyproject.toml`` 与打包版本资源均应与之一致，F22）。
-__version__ = "0.13.8"
+__version__ = "0.13.9"
 
 SCHEMA_VERSION = 1
 
@@ -307,6 +307,8 @@ class RepairResult:
     already_authenticated: bool = False
     # Only affirmative evidence of a read-only check permits a short retry.
     no_login_sent: bool = False
+    #: 认证失败的机器可读细分类别，便于日志和受控重试。
+    diagnostic: Optional[str] = None
 
     @property
     def ok(self) -> bool:
@@ -849,7 +851,8 @@ class LoginOutcome(tuple):
 
     def __new__(cls, ok: bool, detail: str, status: Optional["PortalStatus"] = None,
                 error_code: Optional[str] = None,
-                already_authenticated: bool = False, no_login_sent: bool = False) -> "LoginOutcome":
+                already_authenticated: bool = False, no_login_sent: bool = False,
+                diagnostic: Optional[str] = None) -> "LoginOutcome":
         obj = super().__new__(cls, (bool(ok), str(detail)))
         obj.ok = bool(ok)
         obj.detail = str(detail)
@@ -858,6 +861,7 @@ class LoginOutcome(tuple):
         obj.error_code = error_code
         obj.already_authenticated = bool(already_authenticated)
         obj.no_login_sent = bool(no_login_sent or already_authenticated)
+        obj.diagnostic = diagnostic
         return obj
 
     def __repr__(self) -> str:  # pragma: no cover - 便于调试，不含秘密
@@ -1282,7 +1286,8 @@ def repair_service(session: Any, options: RepairOptions, clock: Callable[[], flo
                        error_code=outcome.error_code or E_AUTH_REJECTED,
                        retryable=retryable,
                        needs_user=(outcome.status is PortalStatus.NEEDS_USER),
-                       status=outcome.status, detail=outcome.detail)
+                       status=outcome.status, detail=outcome.detail,
+                       diagnostic=getattr(outcome, "diagnostic", None))
 
     # 7) 公网复核（Portal 已认证但公网可能仍异常，两者独立报告）
     # An existing session has no new login to propagate. Keep the bound

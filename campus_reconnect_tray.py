@@ -3998,9 +3998,11 @@ class TrayApp:
     def _automatic_setup_tick(self):
         if not self._automatic_setup_armed or self._cancelled():
             return
-        if self.get_config().get("lifeline_enabled", False):
-            # Lifeline owns proxy recovery and must keep its transaction intact.
-            return
+        # The lifeline owns runtime proxy recovery, while this setup owns the
+        # persistent Portal direct rules. They are independent transactions.
+        # Skipping setup whenever lifeline is enabled left TUN without the
+        # campus route exclusion after a reboot, which made first login depend
+        # on manually disabling TUN.
         if not self.get_config().get("automatic_proxy_enabled", True):
             return
         if self._repair_busy.is_set() or self._lifeline_busy.is_set():
@@ -4110,19 +4112,42 @@ class TrayApp:
                 session.portal_post_guard = post_guard
             if not standby and cfg.get("auto_wifi_radio_enabled") is True:
                 session.hooks["response"].append(self._note_portal_post)
-            link = SnnuBackupLink(
-                ops=engine._snnu_ops(session, observer, self.log, wifi.interface,
-                                     require_web=True, force_login=force_login,
-                                     captcha_max_attempts=cfg.get("captcha_max_attempts", 3),
-                                     cancelled=cancelled,
-                                     sleep=wait), session=session,
-                target_ssid=cfg.get("ssid") or "SNNU", interface=wifi.interface,
-                if_index=wifi.if_index, source_ip=wifi.source_ip,
-                allow_auth=True, reconnect_wifi=reconnect_wifi, port=cfg.get("port"),
-                operator=cfg.get("yys", "mobile"),
-                account_format=cfg.get("account_format", "plain"),
-                sleep=wait, log=self.log.info)
-            result = link.run()
+            def run_link():
+                link = SnnuBackupLink(
+                    ops=engine._snnu_ops(session, observer, self.log, wifi.interface,
+                                         require_web=True, force_login=force_login,
+                                         captcha_max_attempts=cfg.get("captcha_max_attempts", 3),
+                                         cancelled=cancelled,
+                                         sleep=wait), session=session,
+                    target_ssid=cfg.get("ssid") or "SNNU", interface=wifi.interface,
+                    if_index=wifi.if_index, source_ip=wifi.source_ip,
+                    allow_auth=True, reconnect_wifi=reconnect_wifi, port=cfg.get("port"),
+                    operator=cfg.get("yys", "mobile"),
+                    account_format=cfg.get("account_format", "plain"),
+                    sleep=wait, log=self.log.info)
+                return link.run()
+
+            result = run_link()
+            repair = getattr(result, "repair", None)
+            diagnostic = str(getattr(repair, "diagnostic", "") or "")
+            retryable_path = diagnostic in {"PORTAL_RESPONSE_UNKNOWN",
+                                            "PORTAL_REDIRECT_UNTRUSTED",
+                                            "PORTAL_REDIRECT_LOOP",
+                                            "CAPTCHA_FORM_INVALID"}
+            if (retryable_path and getattr(repair, "no_login_sent", False)
+                    and cfg.get("automatic_proxy_enabled", True) and not cancelled()):
+                try:
+                    from campus_auto_setup import windows_setup
+                    setup = getattr(self, "_automatic_setup", None)
+                    if setup is None:
+                        setup = self._automatic_setup = windows_setup(cancelled=cancelled)
+                    prepared = setup.run()
+                    self.log.info("[Portal路径复查] %s，重试认证路径", prepared.message)
+                    if not cancelled():
+                        result = run_link()
+                except Exception as exc:
+                    self.log.warning("[Portal路径复查] 未完成（%s），保留首次结果",
+                                     type(exc).__name__)
         if getattr(getattr(result, "repair", None), "error_code", None) == E_AUTH_DEVICE_LIMIT:
             self._device_limit_retry_at = time.monotonic() + 900
             from campus_install import atomic_json

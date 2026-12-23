@@ -34,7 +34,8 @@ def offline(tmp_path):
 
 @pytest.mark.parametrize("scenario,delay", [
     ("unreachable", 15), ("reused", 30), ("failed_post", 300),
-    ("degraded_after_post", 300), ("password", 300), ("unknown", 300)])
+    ("degraded_after_post", 300), ("password", 300), ("unknown", 300),
+    ("captcha_form_unknown", 15)])
 def test_only_proven_no_submit_can_retry_early(tmp_path, scenario, delay):
     controller, _, _ = offline(tmp_path)
     result = {
@@ -44,6 +45,9 @@ def test_only_proven_no_submit_can_retry_early(tmp_path, scenario, delay):
         "degraded_after_post": _run(login=LoginOutcome(True, "accepted"))[0],
         "password": RepairResult(needs_user=True, retryable=False, error_code="E_AUTH_REJECTED"),
         "unknown": RepairResult(),
+        "captcha_form_unknown": RepairResult(
+            detail="captcha form unavailable", status=PortalStatus.NEEDS_USER,
+            error_code="E_AUTH_CAPTCHA", needs_user=True, no_login_sent=True),
     }[scenario]
     controller.ops.repair = Mock(return_value=result)
     controller.tick(1000)

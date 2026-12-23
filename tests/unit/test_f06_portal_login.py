@@ -105,6 +105,7 @@ def test_t16_captcha_page_needs_user():
     assert outcome.ok is False
     assert outcome.status is PortalStatus.NEEDS_USER
     assert outcome.error_code == E_AUTH_CAPTCHA
+    assert outcome.diagnostic == "CAPTCHA_FORM_INVALID"
 
 
 def test_t16_unknown_structure_needs_user():
@@ -114,6 +115,30 @@ def test_t16_unknown_structure_needs_user():
     assert outcome.ok is False
     assert outcome.status is PortalStatus.NEEDS_USER
     assert outcome.error_code == E_PORTAL_STRUCTURE_UNKNOWN
+    assert outcome.diagnostic == "PORTAL_RESPONSE_UNKNOWN"
+
+
+def test_login_page_same_origin_redirect_is_followed_before_captcha_parse():
+    session = FakeSession()
+    session.route(LOGIN_JSP, [
+        FakeResponse(302, "", headers={"Location": LOGIN_JSP}),
+        FakeResponse(200, "<html>login</html>")])
+    session.route(USERSTATUS, FakeResponse(200, "not online"))
+    session.route(LOGIN_ACTION, FakeResponse(200, REAL_STATUS_PAGE, encoding="utf-8"))
+    outcome = engine.portal_login(session, "20210001", "pw", "mobile", PORT, LOG)
+    assert outcome.ok is True
+    assert len([call for call in session.calls
+                if call["method"] == "GET" and call["url"] == LOGIN_JSP]) == 2
+
+
+def test_login_page_cross_origin_redirect_is_rejected_before_credentials():
+    session = FakeSession()
+    session.route(LOGIN_JSP, FakeResponse(
+        302, "", headers={"Location": "http://evil.example/login.jsp"}))
+    outcome = engine.portal_login(session, "123456", "pw", "mobile", PORT, LOG)
+    assert outcome.ok is False and outcome.no_login_sent is True
+    assert not session.posts()
+    assert not [call for call in session.calls if "evil.example" in call["url"]]
 
 
 def test_t16_navigation_script_words_do_not_trigger_error_classification():

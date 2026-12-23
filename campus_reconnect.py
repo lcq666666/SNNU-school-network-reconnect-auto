@@ -55,7 +55,7 @@ except ImportError:
     print("缺少依赖，请先运行: py -m pip install requests keyring")
     raise SystemExit(2)
 
-from campus_core import (E_AUTH_DEVICE_LIMIT, E_AUTH_REJECTED, E_PORTAL_STRUCTURE_UNKNOWN,
+from campus_core import (E_AUTH_CAPTCHA, E_AUTH_DEVICE_LIMIT, E_AUTH_REJECTED, E_PORTAL_STRUCTURE_UNKNOWN,
                          E_PORTAL_UNREACHABLE, MAX_BODY_BYTES, PROBE_EXACT,
                          PROBE_HTML_TITLE, BrowserLaunchResult, PortalResolution,
                          PortalStatus, ProbeResult, ProbeSpec, RepairAdapters,
@@ -1504,6 +1504,33 @@ def portal_login_detailed(session: requests.Session, account: str, password: str
                             status=PortalStatus.AUTH_REQUIRED,
                             error_code=E_PORTAL_UNREACHABLE, no_login_sent=True)
 
+    # A same-origin canonical redirect can appear during startup. Follow it as
+    # a credential-free GET so the CAPTCHA form can be inspected safely.
+    if login_page.status_code in (301, 302, 303):
+        ok, target, reason = check_redirect_target(
+            login_page.headers.get("Location", ""), base + "/snnuportal/",
+            allowed_paths=(LOGIN_JSP, USERSTATUS_JSP))
+        if not ok:
+            return LoginOutcome(False, "登录页重定向未被信任: %s" % reason,
+                                status=PortalStatus.NEEDS_USER,
+                                error_code=E_PORTAL_STRUCTURE_UNKNOWN,
+                                no_login_sent=True, diagnostic="PORTAL_REDIRECT_UNTRUSTED")
+        try:
+            login_page = session.get(target, timeout=(3, 6), allow_redirects=False)
+        except requests.RequestException as exc:
+            return LoginOutcome(False, "无法获取登录页重定向目标: %s" % type(exc).__name__,
+                                status=PortalStatus.AUTH_REQUIRED,
+                                error_code=E_PORTAL_UNREACHABLE, no_login_sent=True)
+        if login_page.status_code in (301, 302, 303):
+            return LoginOutcome(False, "登录页重定向循环，无法确认表单结构",
+                                status=PortalStatus.NEEDS_USER,
+                                error_code=E_PORTAL_STRUCTURE_UNKNOWN,
+                                no_login_sent=True, diagnostic="PORTAL_REDIRECT_LOOP")
+    if not 200 <= login_page.status_code < 300:
+        return LoginOutcome(False, "登录页返回 HTTP %d（无法确认表单结构）" % login_page.status_code,
+                            status=PortalStatus.AUTH_REQUIRED,
+                            error_code=E_PORTAL_UNREACHABLE, no_login_sent=True)
+
     # 2) 只读预检：已有会话且就是本账号 → 不 POST、不声称验证了新密码
     #    （F75-12：状态页显示 `学号@运营商`、提交为纯学号，须按规范化账号比较）
     pre = read_status_page(session, port, log)
@@ -1556,7 +1583,8 @@ def portal_login_detailed(session: requests.Session, account: str, password: str
         status = PortalStatus.NEEDS_USER if "重定向" in error or "重放" in error \
             else PortalStatus.AUTH_REQUIRED
         return LoginOutcome(False, error, status=status,
-                            error_code=E_PORTAL_STRUCTURE_UNKNOWN)
+                            error_code=E_PORTAL_STRUCTURE_UNKNOWN,
+                            diagnostic="PORTAL_RESPONSE_UNKNOWN")
 
     limited = portal_device_limit(body)
     if limited is not None:
@@ -1577,15 +1605,19 @@ def portal_login_detailed(session: requests.Session, account: str, password: str
         return LoginOutcome(True, "Portal 确认已在线（状态页账号完整匹配）",
                             status=PortalStatus.ONLINE)
     if outcome.status is PortalStatus.NEEDS_USER:
+        diagnostic = ("CAPTCHA_FORM_INVALID" if outcome.error_code == E_AUTH_CAPTCHA
+                      else "PORTAL_RESPONSE_UNKNOWN")
         return LoginOutcome(False, outcome.detail, status=PortalStatus.NEEDS_USER,
-                            error_code=outcome.error_code or E_PORTAL_STRUCTURE_UNKNOWN)
+                            error_code=outcome.error_code or E_PORTAL_STRUCTURE_UNKNOWN,
+                            diagnostic=diagnostic)
     hint = extract_error_hint(body)
     if hint:
         return LoginOutcome(False, "Portal 返回失败信息: " + hint,
                             status=PortalStatus.NEEDS_USER, error_code=E_AUTH_REJECTED)
     return LoginOutcome(False, "登录响应未能确认成功（状态页无有效登录账号）",
                         status=PortalStatus.AUTH_REQUIRED,
-                        error_code=E_PORTAL_STRUCTURE_UNKNOWN)
+                        error_code=E_PORTAL_STRUCTURE_UNKNOWN,
+                        diagnostic="PORTAL_RESPONSE_UNKNOWN")
 
 
 def portal_device_limit(body: str) -> Optional[LoginOutcome]:
