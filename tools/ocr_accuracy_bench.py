@@ -1,4 +1,4 @@
-﻿"""Synthetic 4-digit CAPTCHA OCR accuracy bench (offline, deterministic).
+"""Synthetic 4-digit CAPTCHA OCR accuracy bench (offline, deterministic).
 
 Generates captcha-style images in six difficulty groups and measures both
 the production path (campus_captcha.recognize_digits: preprocessing
@@ -32,7 +32,7 @@ FONTS = {
     "cour": r"C:\Windows\Fonts\cour.ttf",
 }
 W, H = 120, 44
-GROUPS = ("clean", "noise", "lines", "rotate", "color_font", "hard", "extreme")
+GROUPS = ("clean", "noise", "lines", "rotate", "color_font", "hard", "extreme", "portal_style")
 
 
 def _font(name, size=30):
@@ -85,6 +85,40 @@ def _draw_digits(rng, group):
     return code, buf.getvalue()
 
 
+PORTAL_FONTS = ("timesbd", "times", "arialbd", "georgiab")
+
+
+def _draw_portal_style(rng):
+    """Mimic the real SNNU Portal captcha: 80x26, dark-green digits,
+    slight tilt/offset, thin gray scratch lines crossing the digits."""
+    code = "".join(rng.choice("0123456789") for _ in range(4))
+    img = Image.new("RGB", (80, 26), (255, 255, 255))
+    font_path = "C:\\Windows\\Fonts\\" + rng.choice(PORTAL_FONTS) + ".ttf"
+    font = (ImageFont.truetype(font_path, rng.randint(19, 22))
+            if Path(font_path).is_file() else ImageFont.load_default())
+    for i, ch in enumerate(code):
+        tile = Image.new("RGBA", (22, 26), (0, 0, 0, 0))
+        td = ImageDraw.Draw(tile)
+        fg = (rng.randint(0, 40), rng.randint(60, 110), rng.randint(0, 40))
+        td.text((2, 1), ch, font=font, fill=fg + (255,))
+        tile = tile.rotate(rng.uniform(-8, 8), resample=Image.BICUBIC, expand=False)
+        img.paste(tile, (4 + i * 19, rng.randint(-2, 2)), tile)
+    draw = ImageDraw.Draw(img)
+    for _ in range(rng.randint(10, 18)):
+        x, y = rng.randint(-5, 75), rng.randint(0, 25)
+        ln, ang = rng.randint(8, 26), rng.uniform(0.5, 1.2)
+        shade = rng.randint(90, 170)
+        draw.line([(x, y), (x + ln * 0.6, y + ln * ang * 0.7)],
+                  fill=(shade, shade, shade), width=1)
+    for _ in range(rng.randint(20, 60)):
+        shade = rng.randint(140, 220)
+        draw.point((rng.randint(0, 79), rng.randint(0, 25)),
+                   fill=(shade, shade, shade))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return code, buf.getvalue()
+
+
 def _score(truth, guess):
     if not guess or len(guess) != 4 or not guess.isdigit():
         return 0, 0
@@ -111,7 +145,8 @@ def main():
                  "raw_exact": 0, "raw_chars": 0, "raw_invalid": 0,
                  "prod_ms": []}
         for _ in range(args.per_group):
-            truth, png = _draw_digits(rng, group)
+            truth, png = (_draw_portal_style(rng) if group == "portal_style"
+                          else _draw_digits(rng, group))
             stats["n"] += 1
             start = time.perf_counter()
             try:
