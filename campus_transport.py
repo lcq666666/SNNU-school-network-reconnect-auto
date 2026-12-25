@@ -6,7 +6,9 @@ import inspect
 import ipaddress
 import random
 import socket
+import ssl
 import struct
+import threading
 from types import SimpleNamespace
 from typing import Iterable, Optional
 
@@ -17,6 +19,69 @@ from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.poolmanager import PoolManager
 
 IP_UNICAST_IF = 31
+
+_shared_ssl_context = None
+_shared_ssl_lock = threading.Lock()
+
+
+def shared_ssl_context() -> ssl.SSLContext:
+    """进程级共享 TLS 上下文：certifi 根证书只加载一次。
+
+    2026-12-25 本机实测（已安装版 OpenSSL 3.0.16；同为 3.0 系的
+    OpenSSL 3.0.18 环境复现）：``load_verify_locations(certifi)``
+    单次约 3.2 CPU 秒；requests/urllib3 默认每条新 HTTPS 连接都
+    重新加载，
+    接口验证每轮多站 HTTPS 因此烧掉十余 CPU 秒（verify(ethernet)
+    实测 13.5 CPU 秒，共享上下文后 0.03~0.06 CPU 秒）。信任根仍为
+    certifi，与 requests 默认 ``verify=True`` 一致，不改变证书校验
+    语义；首次调用的一次性加载成本由调用方预热线程承担。
+    """
+    global _shared_ssl_context
+    ctx = _shared_ssl_context
+    if ctx is not None:
+        return ctx
+    with _shared_ssl_lock:
+        if _shared_ssl_context is None:
+            try:
+                import certifi
+            except ImportError:  # certifi 是 requests 的硬依赖，正常不会缺
+                _shared_ssl_context = ssl.create_default_context()
+            else:
+                _shared_ssl_context = ssl.create_default_context(
+                    cafile=certifi.where())
+        return _shared_ssl_context
+
+
+def apply_shared_ssl_context(kwargs: dict) -> dict:
+    """为连接池参数注入共享 SSL 上下文（原地修改并返回 kwargs）。
+
+    仅处理默认信任根路径：调用方显式传入 ssl_context、自定义 CA
+    文件/目录/数据时原样保留其语义，不注入共享上下文、不丢弃
+    ca_* 参数。默认路径（无 CA 参数，或 ca_certs 恰为 certifi
+    默认包）才注入共享上下文并移除 ca_*，避免 urllib3 每条连接
+    重复 load_verify_locations。
+    """
+    if kwargs.get("ssl_context"):
+        return kwargs
+    if kwargs.get("ca_cert_dir") or kwargs.get("ca_cert_data"):
+        return kwargs
+    ca_certs = kwargs.get("ca_certs")
+    if ca_certs:
+        try:
+            import certifi
+        except ImportError:
+            return kwargs
+
+        def _norm(path) -> str:
+            return str(path).replace("\\", "/").rstrip("/").lower()
+
+        if _norm(ca_certs) != _norm(certifi.where()):
+            return kwargs
+    kwargs["ssl_context"] = shared_ssl_context()
+    kwargs.pop("ca_certs", None)
+    kwargs.pop("ca_cert_dir", None)
+    kwargs.pop("ca_cert_data", None)
+    return kwargs
 
 
 def _qname(name: str) -> bytes:
@@ -86,6 +151,8 @@ class _ScopedHTTPSPool(HTTPSConnectionPool):
 
     def __init__(self, host, port=None, transport=None, **kwargs):
         self.transport = transport
+        # 默认信任根由共享上下文承载；显式上下文/自定义 CA 原样保留。
+        apply_shared_ssl_context(kwargs)
         super().__init__(host, port=port, **kwargs)
 
     def _new_conn(self):
@@ -121,6 +188,28 @@ class _ScopedAdapter(HTTPAdapter):
     def __init__(self, transport):
         self.transport = transport
         super().__init__()
+
+    def cert_verify(self, conn, url, verify, cert):
+        # verify=True 时根证书由共享 SSL 上下文承载（见
+        # shared_ssl_context），不得再把 certifi 路径写回连接，
+        # 否则 urllib3 每条连接都会重复加载根证书。
+        if verify is True:
+            conn.cert_reqs = "CERT_REQUIRED"
+            conn.ca_certs = None
+            conn.ca_cert_dir = None
+            if cert:
+                conn.cert_file = cert[0] if isinstance(cert, tuple) else cert
+                conn.key_file = (cert[1] if isinstance(cert, tuple)
+                                 and len(cert) > 1 else None)
+            return
+        # verify=False / 自定义 CA 路径：脱离共享上下文，避免 urllib3
+        # 把 CERT_NONE / 自定义根证书写进进程级共享对象。urllib3 把
+        # ssl_context 存在连接池的 conn_kw 里，一并清除。
+        conn.ssl_context = None
+        conn_kw = getattr(conn, "conn_kw", None)
+        if isinstance(conn_kw, dict):
+            conn_kw.pop("ssl_context", None)
+        return super().cert_verify(conn, url, verify, cert)
 
     def send(self, request, stream=False, timeout=None, verify=True,
              cert=None, proxies=None):

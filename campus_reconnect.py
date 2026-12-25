@@ -216,6 +216,14 @@ def _build_ipv4_adapter():
     class _IPv4HTTPSConnectionPool(HTTPSConnectionPool):
         ConnectionCls = _IPv4HTTPSConnection
 
+        def __init__(self, host, port=None, **kwargs):
+            # 与接口受限传输共用同一共享 SSL 上下文，避免每条 HTTPS
+            # 连接重复加载 certifi 根证书（OpenSSL 3.0 实测约
+            # 3.2 CPU 秒/次）；显式上下文/自定义 CA 原样保留。
+            from campus_transport import apply_shared_ssl_context
+            apply_shared_ssl_context(kwargs)
+            super().__init__(host, port=port, **kwargs)
+
     class _IPv4PoolManager(PoolManager):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
@@ -228,6 +236,25 @@ def _build_ipv4_adapter():
             self.poolmanager = _IPv4PoolManager(
                 num_pools=connections, maxsize=maxsize,
                 block=block, **pool_kwargs)
+
+        def cert_verify(self, conn, url, verify, cert):
+            # 同 _ScopedAdapter：verify=True 时根证书由共享上下文承载，
+            # 不把 certifi 路径写回连接触发重复加载；其余情况脱离
+            # 共享上下文，防止污染进程级对象。
+            if verify is True:
+                conn.cert_reqs = "CERT_REQUIRED"
+                conn.ca_certs = None
+                conn.ca_cert_dir = None
+                if cert:
+                    conn.cert_file = cert[0] if isinstance(cert, tuple) else cert
+                    conn.key_file = (cert[1] if isinstance(cert, tuple)
+                                     and len(cert) > 1 else None)
+                return
+            conn.ssl_context = None
+            conn_kw = getattr(conn, "conn_kw", None)
+            if isinstance(conn_kw, dict):
+                conn_kw.pop("ssl_context", None)
+            return super().cert_verify(conn, url, verify, cert)
 
     return _IPv4HTTPAdapter()
 
@@ -798,7 +825,12 @@ class PathVerifier:
                  cross: Tuple[ProbeSpec, ...] = VERIFY_CROSS,
                  min_cross: int = VERIFY_MIN_CROSS,
                  timeout: Tuple[float, float] = VERIFY_TIMEOUT,
-                 parallel: bool = False) -> None:
+                 parallel: bool = False,
+                 cache_enabled: bool = False,
+                 success_ttl: float = 10.0,
+                 failure_base_ttl: float = 20.0,
+                 failure_max_ttl: float = 120.0,
+                 clock: Optional[Callable[[], float]] = None) -> None:
         self.parallel = parallel
         self._scope_lock = threading.Lock()
         self.engine = engine
@@ -809,6 +841,25 @@ class PathVerifier:
         self.timeout = timeout
         self._scoped: Any = None
         self._key: Optional[Any] = None
+        # ---- 验证结果共享缓存 + 单飞 + 失败退避（V0.13.10，默认关）---- #
+        # 采集器 / 双链路 / 三层恢复 / 无线热备在同一周期内重复验证同一
+        # 接口；开启后同键（角色+ifIndex+源 IP+DNS+代次）结果在 TTL 内
+        # 复用，并发同键请求只真正探测一次。成功结果 TTL 很短（仅合并
+        # 近同时的重复调用，不得让过期成功为路由切换/UU 重启背书；
+        # 清退前的轻量复核 verify_gate 始终绕过缓存实测）；失败结果
+        # 按连续失败次数指数退避（fail-closed 方向，复用只会推迟
+        # 恢复检出，不会误报可用）；PROBE_UNRELIABLE 不缓存。
+        self.cache_enabled = bool(cache_enabled)
+        self.success_ttl = float(max(0.0, success_ttl))
+        self.failure_base_ttl = float(max(0.0, failure_base_ttl))
+        self.failure_max_ttl = float(max(self.failure_base_ttl,
+                                         failure_max_ttl))
+        self._clock = clock or time.monotonic
+        self._cache_lock = threading.Lock()
+        self._cache: dict = {}
+        self._inflight: dict = {}
+        self.cache_hits = 0
+        self.probes_run = 0
 
     # ---- transport 复用与作废 ----
     def _scoped_for(self, path: PathVerificationRequest) -> Any:
@@ -871,7 +922,62 @@ class PathVerifier:
         return session, None
 
     def verify(self, path: PathVerificationRequest) -> PathVerificationResult:
-        """完整验证：闸门（百度）+ 交叉站点（≥2）**全部经指定接口**发出。"""
+        """完整验证：闸门（百度）+ 交叉站点（≥2）**全部经指定接口**发出。
+
+        ``cache_enabled`` 时同键结果在 TTL 内复用、并发同键单飞；
+        键含代次，接口/IP/DNS/代次任一变化即不命中。``verify_gate``
+        轻量复核不走此缓存。
+        """
+        if not self.cache_enabled:
+            return self._verify_uncached(path)
+        key = (path.role, path.interface_index, path.source_ip,
+               tuple(path.dns_servers), path.network_generation)
+        while True:
+            now = self._clock()
+            with self._cache_lock:
+                entry = self._cache.get(key)
+                if entry is not None and now < entry[0]:
+                    self.cache_hits += 1
+                    return entry[1]
+                event = self._inflight.get(key)
+                if event is None:
+                    event = threading.Event()
+                    self._inflight[key] = event
+                    break
+            # 已有同键验证在途：等待其结果后复用；超时则自行实测，
+            # 避免领导者卡死时所有调用方一起卡死。
+            if not event.wait(60.0):
+                return self._verify_uncached(path)
+        try:
+            result = self._verify_uncached(path)
+            with self._cache_lock:
+                self.probes_run += 1
+                prev = self._cache.get(key)
+                failures = prev[2] if prev is not None else 0
+                if result.allows_recovery:
+                    ttl, failures = self.success_ttl, 0
+                elif result.reliability != PATH_OK:
+                    ttl = 0.0          # 探测不可信：不缓存，下轮实测
+                elif result.captive_portal:
+                    # 门户劫持是可行动状态，退避封顶 30 秒以免延迟认证。
+                    failures += 1
+                    ttl = min(30.0, self.failure_base_ttl)
+                else:
+                    failures += 1
+                    ttl = min(self.failure_max_ttl,
+                              self.failure_base_ttl * (2 ** (failures - 1)))
+                if ttl > 0:
+                    self._cache[key] = (self._clock() + ttl, result, failures)
+                else:
+                    self._cache.pop(key, None)
+            return result
+        finally:
+            with self._cache_lock:
+                self._inflight.pop(key, None)
+            event.set()
+
+    def _verify_uncached(self, path: PathVerificationRequest
+                         ) -> PathVerificationResult:
         started = time.monotonic()
 
         if self.parallel:
