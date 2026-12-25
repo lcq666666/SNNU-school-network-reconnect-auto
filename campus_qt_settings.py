@@ -119,6 +119,9 @@ SETTINGS_SPEC = (
     SettingSpec("standby_session_reset_enabled",
                 "允许核验异常旧会话后无注销重认证",
                 "恢复", "在线守护 · 高风险区", "switch", True),
+    SettingSpec("portal_disconnect_relogin_enabled",
+                "假死会话无注销重认证仍失败时，允许断开并重新登录（含验证码）",
+                "恢复", "在线守护 · 高风险区", "switch", True),
     # UU Remote
     SettingSpec("remote_restart_enabled",
                 "网络恢复且接口受限验证通过后，尝试无清退唤起 UU 远程（默认关闭）",
