@@ -4441,6 +4441,7 @@ class TrayApp:
             snapshot = getattr(initial, "snapshot", None)
             wifi = getattr(snapshot, "wifi", None)
             if wifi is None:
+                self.log.info("[无线会话恢复] 快照缺少 Wi-Fi 接口，保留现有会话")
                 return None
             original = getattr(self, "_last_auth_binding", None)
             if original is not None and original != (wifi.if_index, wifi.source_ip, wifi.interface):
@@ -4472,6 +4473,7 @@ class TrayApp:
 
             credentials = get_credentials()
             if not credentials:
+                self.log.info("[无线会话恢复] 未取得保存的凭据，保留现有会话")
                 return None
             account = credentials[0]
             del credentials

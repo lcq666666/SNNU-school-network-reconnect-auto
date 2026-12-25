@@ -163,6 +163,13 @@ class RecoveryPolicy:
     reboot_countdown: float = 0.0
     transient_repair_retry_delay: float = 15.0
     failure_samples: int = 1
+    # Portal reports the account online while public probes keep failing
+    # (stale/zombie session).  After this many consecutive check-only
+    # rounds, escalate once per outage to the verified session renewal
+    # (recheck_degraded: identity-checked relogin, never a logout), then
+    # back off instead of re-checking every ~30 s indefinitely.
+    degraded_escalation_rounds: int = 2
+    degraded_escalation_backoff: float = 300.0
 
 
 class RecoveryController:
@@ -196,6 +203,8 @@ class RecoveryController:
         self._next_wifi_only = 0.0
         self._next_degraded_check = None
         self._failure_samples = 0
+        self._degraded_rounds = 0
+        self._degraded_escalated = False
         self.lock = threading.RLock()
 
     def save(self):
@@ -271,6 +280,7 @@ class RecoveryController:
             self._failure_samples += 1
         if network is True:
             self._next_degraded_check = None
+            self._reset_degraded_escalation()
         if network is not None:
             self._wifi_only_since = None
         if network is None:
@@ -361,6 +371,7 @@ class RecoveryController:
                 or self.state["stage"] in ("uu_observe", "uu_restart", "uu_wait")):
             self.state.update(stage="confirming", outage_at=now,
                               next_action=now + self.policy.confirmation_delay)
+            self._reset_degraded_escalation()
             self._outage_mono = mono_now
             self._stale_reloaded_outage = False
             self.save()
@@ -479,6 +490,47 @@ class RecoveryController:
     def campus_retry_at(self):
         return self._next_wifi_only
 
+    def _reset_degraded_escalation(self):
+        self._degraded_rounds = 0
+        self._degraded_escalated = False
+
+    @staticmethod
+    def _is_degraded_no_login(result):
+        # Portal confirmed online, public access still failing, and the
+        # round sent no login (already-authenticated short-circuit).
+        return (getattr(result, "auth_ok", None) is True
+                and getattr(result, "network_ok", None) is False
+                and getattr(result, "no_login_sent", False)
+                and not getattr(result, "needs_user", False))
+
+    def _escalate_degraded(self, outcome, delay):
+        # One verified renewal attempt per outage; afterwards back off so
+        # a proxy/DNS-caused probe failure cannot kick the session in a
+        # 30 s loop.  Returns (outcome, ok, detail, delay).
+        self._degraded_escalated = True
+        self.log("Portal 假在线已连续 %d 轮，升级为核验后无注销重认证"
+                 % self._degraded_rounds)
+        renewed = None
+        if self.ops.recheck_degraded is not None:
+            try:
+                renewed = self.ops.recheck_degraded()
+            except Exception as exc:
+                self.log("Portal 假在线升级未完成（%s），退回等待"
+                         % type(exc).__name__)
+        if isinstance(renewed, RepairResult):
+            outcome = renewed
+            delay = self._repair_delay(renewed)
+            self.log("Portal 假在线升级结果：%s"
+                     % ("已提交登录" if not renewed.no_login_sent
+                        else "仍未提交登录（安全核验未通过或冷却中）"))
+        else:
+            self.log("Portal 假在线升级结果：重认证未执行，退回等待")
+        ok = outcome.network_ok is True
+        if not ok:
+            delay = max(delay, float(self.policy.degraded_escalation_backoff))
+            self.log("Portal 假在线升级后公网仍未恢复，退避 %g 秒再检查" % delay)
+        return outcome, ok, outcome.detail, delay
+
     def _repair_delay(self, result):
         """Only read-only outcomes get a shorter retry than an actual login."""
         normal = self.policy.repair_retry_delay
@@ -544,6 +596,24 @@ class RecoveryController:
             if isinstance(outcome, RepairResult):
                 ok, detail = outcome.network_ok is True, outcome.detail
                 delay = self._repair_delay(outcome)
+                if ok:
+                    self._reset_degraded_escalation()
+                elif self._is_degraded_no_login(outcome):
+                    self._degraded_rounds += 1
+                    needed = max(1, int(self.policy.degraded_escalation_rounds))
+                    self.log("Portal 假在线连续第 %d/%d 轮"
+                             "（已在线但公网未通、未提交登录）"
+                             % (self._degraded_rounds, needed))
+                    if self._degraded_rounds >= needed:
+                        if not self._degraded_escalated:
+                            outcome, ok, detail, delay = self._escalate_degraded(
+                                outcome, delay)
+                        else:
+                            delay = max(
+                                delay,
+                                float(self.policy.degraded_escalation_backoff))
+                else:
+                    self._reset_degraded_escalation()
                 if not ok:
                     self.log("校园网恢复：%s，%g 秒后可重试（公网检测继续）" % (
                         "仅检查，未提交登录" if outcome.no_login_sent else "登录已提交或结果未确认",
@@ -552,7 +622,7 @@ class RecoveryController:
                         self.log("校园网认证诊断：%s" % outcome.diagnostic)
             else:
                 ok, detail = outcome
-            if not ok and self.ops.recheck_degraded:
+            if not ok and self.ops.recheck_degraded and not self._degraded_escalated:
                 self._next_degraded_check = max(now, self.clock()) + 30
             self.detail = detail
             self.log("公网验证通过" if ok else "公网尚未恢复，等待下一轮复核")
