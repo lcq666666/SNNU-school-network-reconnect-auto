@@ -507,6 +507,7 @@ class TraySnapshotSource:
                  collect_timeout: float = DEFAULT_COLLECT_TIMEOUT,
                  min_interval: float = DEFAULT_MIN_INTERVAL,
                  degraded_grace: float = DEFAULT_DEGRADED_GRACE,
+                 adaptive_gap_cap: float = 30.0,
                  max_inflight: int = 3,
                  spawn: Optional[Callable[[Callable[[], None]], Any]] = None,
                  log: Optional[Callable[[str], None]] = None) -> None:
@@ -519,6 +520,13 @@ class TraySnapshotSource:
         # 阶段 B：宽限必须严格有界，构造时即钳到硬上限，防止配置成永久降级。
         self.degraded_grace = float(min(MAX_DEGRADED_GRACE,
                                         max(0.0, degraded_grace)))
+        #: 自适应采集间隔上限：上一轮采集显著慢于 min_interval 时，
+        #: 下一轮最小间隔 = min(上一轮耗时, adaptive_gap_cap)，避免
+        #: 采集本身耗时数十秒时仍连轴转（V0.13.10）；快采集不额外
+        #: 限流，仍只受 min_interval 约束。
+        self.adaptive_gap_cap = float(max(0.0, adaptive_gap_cap))
+        self._last_collect_finished_at: Optional[float] = None
+        self._last_collect_duration = 0.0
         self._max_inflight = int(max(1, max_inflight))
         self._hard_inflight_limit = self._max_inflight * 2
         self._spawn = spawn or _default_spawn
@@ -702,6 +710,14 @@ class TraySnapshotSource:
                     and (stamp - self._last_request_at) < self.min_interval):
                 self.throttled += 1
                 return False
+            if (self._last_collect_finished_at is not None
+                    and self._last_collect_duration
+                    > max(self.min_interval, 5.0)):
+                gap = min(self.adaptive_gap_cap,
+                          self._last_collect_duration)
+                if (stamp - self._last_collect_finished_at) < gap:
+                    self.throttled += 1
+                    return False
             self._last_request_at = stamp
             self._collecting = True
             self._collect_started_at = stamp
@@ -784,6 +800,9 @@ class TraySnapshotSource:
                            % (task_id, self._active_task_id))
                 return
             self._collecting = False
+            self._last_collect_finished_at = self._clock()
+            self._last_collect_duration = max(
+                0.0, self._last_collect_finished_at - started_at)
             if self._clock() - started_at > self.collect_timeout:
                 self.timeout_count += 1
                 self.generation += 1

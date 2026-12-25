@@ -932,6 +932,9 @@ class TrayApp:
         self._lifeline_next = 0.0
         self._automatic_setup_armed = False
         self._automatic_setup_next = 0.0
+        #: 重复日志降噪台账：key -> (message, first_at, suppressed)
+        self._log_dedupe: dict = {}
+        self._log_dedupe_lock = threading.Lock()
         self._automatic_setup_message = "等待后台检查"
         self._interactive_start = False
         self._automatic_setup = None
@@ -1054,8 +1057,81 @@ class TrayApp:
             from campus_network import WindowsProbeEngine
             from campus_reconnect import PathVerifier
 
-            self._path_verifier = PathVerifier(WindowsProbeEngine(timeout=2), timeout=(2, 3), parallel=True)
+            self._path_verifier = PathVerifier(
+                WindowsProbeEngine(timeout=2), timeout=(2, 3), parallel=True,
+                cache_enabled=True)
+            # 预热共享 SSL 上下文（certifi 根证书一次性加载约数秒 CPU），
+            # 避免首轮 HTTPS 验证在探测线程里同步承担。
+            def _warm():
+                try:
+                    from campus_transport import shared_ssl_context
+                    shared_ssl_context()
+                except Exception:
+                    pass
+            threading.Thread(target=_warm, daemon=True,
+                             name="campus-ssl-warm").start()
         return self._path_verifier
+
+    def _log_repeated(self, key: str, level: int, message: str,
+                      window: float = 300.0) -> bool:
+        """重复日志降噪：同 key 同文案在窗口内只记首条，其余计数省略。
+
+        窗口到期或文案变化时记新条并附带此前省略次数。返回是否已记录。
+        """
+        now = time.monotonic()
+        dedupe = getattr(self, "_log_dedupe", None)
+        if dedupe is None:
+            dedupe = {}
+            try:
+                self._log_dedupe = dedupe
+                self._log_dedupe_lock = threading.Lock()
+            except Exception:
+                pass
+        lock = getattr(self, "_log_dedupe_lock", None) or threading.Lock()
+        with lock:
+            prev = dedupe.get(key)
+            if prev is not None and prev[0] == message \
+                    and now - prev[1] < window:
+                dedupe[key] = (message, prev[1], prev[2] + 1)
+                return False
+            suppressed = prev[2] if prev is not None else 0
+            dedupe[key] = (message, now, 0)
+        if suppressed:
+            message = "%s（此前同因重复 %d 次已省略）" % (message, suppressed)
+        logger = getattr(self, "log", None)
+        log_fn = getattr(logger, "log", None)
+        if callable(log_fn):
+            log_fn(level, "%s", message)
+        else:
+            level_fn = getattr(
+                logger, logging.getLevelName(level).lower(), None)
+            if callable(level_fn):
+                level_fn(message)
+        return True
+
+    def _heartbeat_keeper_start(self, max_seconds: float = 180.0):
+        """同步长操作期间续监测心跳，返回停止 Event。
+
+        自动准备等操作在监测工作线程同步执行数十秒时，心跳陈旧会被
+        看门狗误判为卡死并重启监测（2026-12-25 实测陈旧 111 秒）。
+        续心跳有界（默认 180 秒），真正卡死仍会被看门狗发现。
+        """
+        stop = threading.Event()
+
+        def keep():
+            deadline = time.monotonic() + max_seconds
+            while not stop.wait(5.0):
+                if time.monotonic() > deadline:
+                    return
+                try:
+                    self._heartbeat = time.monotonic()
+                    self._write_external_heartbeat()
+                except Exception:
+                    return
+
+        threading.Thread(target=keep, daemon=True,
+                         name="campus-heartbeat-keeper").start()
+        return stop
 
     def _build_auto_executor(self):
         """构造 P5 真实组合执行器（**仅**在 AUTO + 显式授权时被调用）。
@@ -1316,7 +1392,8 @@ class TrayApp:
         if busy is None:
             busy = self._verify_path_busy = threading.Event()
         if busy.is_set():
-            self.log.info("[恢复] 已有接口受限验证在途：本次跳过（下一轮重试）")
+            TrayApp._log_repeated(self, "verify-busy", logging.INFO,
+                               "[恢复] 已有接口受限验证在途：本次跳过（下一轮重试）")
             self.dual_path.cancel_verifications(requests)
             return
         busy.set()
@@ -1328,11 +1405,15 @@ class TrayApp:
                 for request in requests:
                     result = verifier.verify(request)
                     if result.allows_recovery:
-                        self.log.info("[恢复] %s 接口受限验证通过：%s",
-                                      request.role, result.reason)
+                        TrayApp._log_repeated(self,
+                            "verify-ok-%s" % request.role, logging.INFO,
+                            "[恢复] %s 接口受限验证通过：%s"
+                            % (request.role, result.reason))
                     else:
-                        self.log.warning("[恢复] %s 接口受限验证未通过：%s",
-                                         request.role, result.reason)
+                        TrayApp._log_repeated(self,
+                            "verify-fail-%s" % request.role, logging.WARNING,
+                            "[恢复] %s 接口受限验证未通过：%s"
+                            % (request.role, result.reason))
                     follow = controller.on_verification(
                         result, now=time.monotonic(), request_epoch=request.network_generation)
                     self._uu_recovery_after_verification(follow, result)
@@ -4016,6 +4097,7 @@ class TrayApp:
         self._automatic_setup_next = now + 300
         self._repair_busy.set()
         self._automatic_setup_message = "正在准备联网保护"
+        keeper = TrayApp._heartbeat_keeper_start(self)
         try:
             if self._automatic_setup is None:
                 from campus_auto_setup import windows_setup
@@ -4028,6 +4110,7 @@ class TrayApp:
             self._automatic_setup_message = "联网保护准备未完成，将在后台重试"
             self.log.warning("[自动准备] 本轮未完成：%s", type(exc).__name__)
         finally:
+            keeper.set()
             self._repair_busy.clear()
 
     def _guard_proxy_health(self):
@@ -4533,7 +4616,9 @@ class TrayApp:
                 self.log.warning("[三层恢复] %s 的备用公网探测通过，等待主探测复核", request.role)
                 partially_online = True
                 continue
-            self.log.info("[三层恢复] %s 接口验证未通过：%s", request.role, result.reason)
+            TrayApp._log_repeated(self,
+                "lifeline-verify-fail-%s" % request.role, logging.INFO,
+                "[三层恢复] %s 接口验证未通过：%s" % (request.role, result.reason))
             if has_confirmed_internet_failure(result):
                 failed = True
                 failed_paths[request.role] = request

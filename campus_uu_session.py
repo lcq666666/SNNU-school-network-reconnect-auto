@@ -126,9 +126,15 @@ class SessionMonitor:
             self.detail = "采集不完整，保留进程"
             note = f"{self.detail}（{type(exc).__name__}）"
             result = None
-        if note != getattr(app, "_uu_sample_note", None):
+        # 同因重复降噪：异常类型轮换（ValueError/TimeoutExpired 等）
+        # 不应每轮刷日志；detail 不变且距上次记录不足 300 秒则省略。
+        now = time.monotonic()
+        if (self.detail != getattr(app, "_uu_sample_detail", None)
+                or now - getattr(app, "_uu_sample_note_at", 0.0) >= 300):
             app.log.info("[UU采样] %s", note)
             app._uu_sample_note = note
+            app._uu_sample_detail = self.detail
+            app._uu_sample_note_at = now
         app._uu_detail = self.detail
         return result
 
