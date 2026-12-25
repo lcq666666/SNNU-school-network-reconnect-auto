@@ -277,6 +277,65 @@ def _prefer_ipv4(session: Optional[requests.Session] = None) -> None:
     session.mount("https://", adapter)
 
 
+class RepeatedLogFilter(logging.Filter):
+    """重复日志降噪过滤器（v0.13.13）。
+
+    稳态下同一条日志每采集周期都写（状态行、采集发布、接口验证结论等），
+    实测 14.6~23.7 行/分钟。按「级别 + 归一化文案（数字折叠为 #）」去重：
+    窗口内重复只计数不落盘，窗口到期后重记一条并附省略次数——既证明进程
+    活着（周期性汇总），又把稳态日志量降一个数量级。文案变化（状态切换、
+    detail 变化）归一化键不同，立即落盘。
+
+    窗口：状态行 300 秒（5 分钟一条汇总）；其余常规行 1800 秒。恢复链关键
+    日志（两档触发/断开/重登/退避/门控/需人工/验证码/身份与世代变化）与
+    ERROR 及以上永不去重，避免关键证据被吞。
+    """
+
+    _EXEMPT = re.compile(
+        r"升级|断开|重登|重新登录|退避|需人工处理|验证码|门控|第一档|第二档|"
+        r"假死|假在线|注销|logoff|登录成功|登录失败|身份变化|世代 +|"
+        r"ACTIVE_PATH_RECOVERED|恢复成功|网络已恢复")
+    _DIGITS = re.compile(r"\d+(?:\.\d+)?")
+
+    def __init__(self, state_window: float = 300.0, window: float = 1800.0,
+                 clock=None):
+        super().__init__()
+        self.state_window = state_window
+        self.window = window
+        self._clock = clock or time.monotonic
+        self._seen: dict = {}
+        self._lock = threading.Lock()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno >= logging.ERROR:
+            return True
+        try:
+            message = record.getMessage()
+        except Exception:
+            return True
+        if self._EXEMPT.search(message):
+            return True
+        key = (record.levelno, self._DIGITS.sub("#", message))
+        window = self.state_window if message.startswith("状态 ->") \
+            else self.window
+        now = self._clock()
+        with self._lock:
+            prev = self._seen.get(key)
+            if prev is not None and now - prev[0] < window:
+                self._seen[key] = (prev[0], prev[1] + 1)
+                return False
+            suppressed = prev[1] if prev is not None else 0
+            self._seen[key] = (now, 0)
+            if len(self._seen) > 512:
+                self._seen = {k: v for k, v in self._seen.items()
+                              if now - v[0] < self.window}
+        if suppressed:
+            record.msg = "%s（此前同因重复 %d 次已省略）" % (
+                message, suppressed)
+            record.args = ()
+        return True
+
+
 def setup_logging(verbose: bool, *, guard: bool = False) -> logging.Logger:
     """配置 ``campus`` logger（幂等）。
 
@@ -285,6 +344,11 @@ def setup_logging(verbose: bool, *, guard: bool = False) -> logging.Logger:
     """
     logger = logging.getLogger("campus_guard" if guard else "campus")
     logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+    # 重复日志降噪（v0.13.13）：幂等安装，重复调用不堆叠。
+    for flt in list(logger.filters):
+        if isinstance(flt, RepeatedLogFilter):
+            logger.removeFilter(flt)
+    logger.addFilter(RepeatedLogFilter())
     # 幂等：先移除本函数此前添加的 handler，避免重复调用时堆叠（对应 T36）。
     for handler in list(logger.handlers):
         if getattr(handler, "_campus_handler", False):
