@@ -198,10 +198,12 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
                 or not getattr(transport, "interface_bound", False)
                 or transport.if_index != wifi.if_index
                 or transport.source_ip != wifi.source_ip):
+            log("无线会话恢复：Portal 会话未绑定当前 Wi-Fi 接口，保留现有会话")
             return None
         from campus_reconnect import resolve_port, portal_base
         port, _ = resolve_port(session, None)
         if port not in (8601, 8602) or (expected_port is not None and port != expected_port):
+            log("无线会话恢复：Portal 端口核对未通过，保留现有会话")
             return None
         base = portal_base(port)
         if not _identity_matches(session, base, wifi, mac, account, log, operator):
