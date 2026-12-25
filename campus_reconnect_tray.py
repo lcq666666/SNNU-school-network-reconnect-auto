@@ -278,6 +278,7 @@ DEFAULT_CONFIG = {
     "automatic_proxy_enabled": True,
     "lifeline_reboot_enabled": False,
     "standby_session_reset_enabled": True,
+    "portal_disconnect_relogin_enabled": True,  # 第二档：假死时断开重登
     "standby_reauth_enabled": False,
     "backup_wifi_profiles": [],
     "backup_wifi_disabled": [],
@@ -4334,7 +4335,7 @@ class TrayApp:
             guard = self._hot_standby = HotStandby(self)
         guard.tick(*getattr(self, "_standby_paths", (None, None, None)))
 
-    def _renew_lifeline_session(self, window, result):
+    def _renew_lifeline_session(self, window, result, disconnect=False):
         from campus_session_reset import is_confirmed_degraded_auth
 
         if not is_confirmed_degraded_auth(result) or getattr(result, "needs_user", False):
@@ -4342,9 +4343,12 @@ class TrayApp:
         with window.renewal_scope(self.get_config()):
             if window.extended:
                 self.log.info("[无线会话恢复] 无可用自动备用网络，本轮含核验和重登共限 90 秒")
+            if disconnect:
+                return self._recover_authenticated_degraded_wifi(
+                    result, disconnect=True)
             return self._recover_authenticated_degraded_wifi(result)
 
-    def _recover_authenticated_degraded_wifi(self, result):
+    def _recover_authenticated_degraded_wifi(self, result, disconnect=False):
         from campus_session_reset import is_confirmed_degraded_auth
 
         if not is_confirmed_degraded_auth(result):
@@ -4358,8 +4362,16 @@ class TrayApp:
                               "可在设置 > 恢复中开启")
                 self._session_reset_disabled_logged = True
             return result
+        if disconnect and not self.get_config().get(
+                "portal_disconnect_relogin_enabled", True):
+            self.log.info("[无线会话恢复] 第二档断开重登未启用，保留现有会话；"
+                          "可在设置 > 恢复中开启")
+            return result
         self._session_reset_disabled_logged = False
-        reset = self._reset_degraded_wifi_session(result)
+        if disconnect:
+            reset = self._reset_degraded_wifi_session(result, disconnect=True)
+        else:
+            reset = self._reset_degraded_wifi_session(result)
         if reset is None:
             return result
         repaired = getattr(reset, "repair", None)
@@ -4369,7 +4381,7 @@ class TrayApp:
         detail = getattr(reset, "detail", "") or "本机无线会话重建未能完成"
         return replace(result, no_login_sent=False, detail="%s；无线会话重建：%s" % (result.detail, detail))
 
-    def _reset_degraded_wifi_session(self, repair_result):
+    def _reset_degraded_wifi_session(self, repair_result, disconnect=False):
         from campus_network import NetworkObserver, WindowsProbeEngine, _interface_dns
         from campus_session_reset import (has_confirmed_internet_failure,
                                           is_confirmed_degraded_auth,
@@ -4383,7 +4395,9 @@ class TrayApp:
         def allowed():
             cfg = self.get_config()
             return (not self._cancelled()
-                    and cfg.get("standby_session_reset_enabled", False))
+                    and cfg.get("standby_session_reset_enabled", False)
+                    and (not disconnect or cfg.get(
+                        "portal_disconnect_relogin_enabled", True)))
 
         if not allowed():
             return None
@@ -4411,6 +4425,14 @@ class TrayApp:
                         and eth.state is HealthState.HEALTHY)):
                 return None
             if tunnel_egress:
+                # TUN/proxy owns the system egress; Portal traffic below is
+                # interface-bound to Wi-Fi, so it bypasses the tunnel.  Log
+                # the suspicion: on 2026-12-25 the user had to close TUN
+                # before the manual disconnect/relogin worked.
+                if not getattr(self, "_tunnel_suspect_logged", False):
+                    self.log.info("[无线会话恢复] 检测到 TUN/代理出口，Portal 交互"
+                                  "走 Wi-Fi 接口绑定路径绕过隧道")
+                    self._tunnel_suspect_logged = True
                 if eth is not None and eth.state is HealthState.HEALTHY:
                     return None
                 from campus_physical_route import PhysicalObserver
@@ -4573,14 +4595,23 @@ class TrayApp:
                 except (TypeError, ValueError):
                     raw_cooldown = 21600
                 reset_interval = max(3600, min(86400, raw_cooldown))
+                if disconnect:
+                    # Separate journal/cooldown: the first tier just reserved
+                    # its own journal minutes ago and must not block tier two.
+                    journal = (data_directory()
+                               / "wireless-session-disconnect.json")
+                    reset_interval = 7200
+                else:
+                    journal = data_directory() / "wireless-session-reset.json"
                 return reset_wireless_session(
                     session=session, wifi=wifi, mac=adapter.mac, account=account,
-                    journal=data_directory() / "wireless-session-reset.json",
+                    journal=journal,
                     primary_ready=failure_still_confirmed,
                     relogin=relogin, operator=cfg_now.get("yys"),
                     reset_interval=reset_interval,
                     enabled=allowed(), cancelled=lambda: not allowed(),
-                    log=self.log.info)
+                    log=self.log.info,
+                    **({"disconnect_first": True} if disconnect else {}))
         except Exception as exc:
             self.log.warning(f"[无线会话恢复] {stage}未完成，已用 {time.monotonic() - started:.1f} 秒，"
                              f"原因 {type(exc).__name__}")
@@ -5172,6 +5203,23 @@ class TrayApp:
                 if self._last_result is not previous:
                     return self._last_result
 
+        def disconnect_relogin():
+            # Second tier: only after the controller confirmed the ghost
+            # session survived the no-logout renewal.  Identity checks,
+            # interface binding, captcha relogin and the persisted
+            # cooldown all live in the shared session-reset path.
+            from campus_session_reset import is_confirmed_degraded_auth
+            previous = getattr(self, "_last_result", None)
+            if (is_confirmed_degraded_auth(previous)
+                    and getattr(self, "_last_auth_binding", None)
+                    and not getattr(previous, "needs_user", False)):
+                self._last_result = TrayApp._renew_lifeline_session(
+                    self, window, previous, disconnect=True)
+                if self._last_result is not previous:
+                    return self._last_result
+            self.log.info("[三层恢复] 第二档断开重登未执行："
+                          "缺少已确认的假在线结果或认证绑定")
+
         def repair(wifi_only=False):
             if wifi_only:
                 result = self._repair_lifeline_wifi(wifi_only=True)
@@ -5284,7 +5332,8 @@ class TrayApp:
                         network_repair=active(campus(network_repair)),
                         wifi_only_repair=active(wifi_only_repair),
                         standby_repair=active(lambda: TrayApp._maintain_hot_standby(self)),
-                        recheck_degraded=active(lambda: None if window.exhausted else campus(recheck_degraded)()))
+                        recheck_degraded=active(lambda: None if window.exhausted else campus(recheck_degraded)()),
+                        disconnect_relogin=active(lambda: None if window.exhausted else campus(disconnect_relogin)()))
                     self._lifeline = RecoveryController(
                         data_directory() / "recovery.json", ops,
                         policy=RecoveryPolicy(
@@ -5300,6 +5349,9 @@ class TrayApp:
                             uu_restart_delay=5.0,
                             uu_confirmation_delay=30.0,
                             manage_system_proxy=False,
+                            degraded_disconnect_enabled=bool(
+                                self.get_config().get(
+                                    "portal_disconnect_relogin_enabled", True)),
                             reboot_countdown=60.0),
                         log=lambda message: self.log.info("[三层恢复] %s", message))
                 self._lifeline.tick(allow_reboot=bool(

@@ -141,6 +141,10 @@ class RecoveryOps:
     standby_repair: Callable | None = None
     wifi_only_repair: Callable | None = None
     recheck_degraded: Callable | None = None
+    # Second tier: disconnect the stale Portal session and log in again
+    # (captcha included).  Only called after the no-logout renewal failed
+    # and degraded rounds keep confirming the ghost session.
+    disconnect_relogin: Callable | None = None
     uu_required: Callable | None = None
 
 
@@ -170,6 +174,14 @@ class RecoveryPolicy:
     # back off instead of re-checking every ~30 s indefinitely.
     degraded_escalation_rounds: int = 2
     degraded_escalation_backoff: float = 300.0
+    # Second tier (v0.13.12): the 2026-12-25 ghost session only cleared
+    # after a manual disconnect + captcha relogin.  After the first-tier
+    # renewal fails, this many further consecutive degraded rounds trigger
+    # one identity-checked disconnect + relogin per outage; failure then
+    # backs off long and asks for a human instead of kicking repeatedly.
+    degraded_disconnect_enabled: bool = True
+    degraded_disconnect_rounds: int = 2
+    degraded_disconnect_backoff: float = 900.0
 
 
 class RecoveryController:
@@ -205,6 +217,8 @@ class RecoveryController:
         self._failure_samples = 0
         self._degraded_rounds = 0
         self._degraded_escalated = False
+        self._degraded_post_rounds = 0
+        self._disconnect_done = False
         self.lock = threading.RLock()
 
     def save(self):
@@ -493,6 +507,13 @@ class RecoveryController:
     def _reset_degraded_escalation(self):
         self._degraded_rounds = 0
         self._degraded_escalated = False
+        self._degraded_post_rounds = 0
+        self._disconnect_done = False
+
+    def _disconnect_pending(self):
+        return (self.policy.degraded_disconnect_enabled
+                and self.ops.disconnect_relogin is not None
+                and not self._disconnect_done)
 
     @staticmethod
     def _is_degraded_no_login(result):
@@ -526,9 +547,49 @@ class RecoveryController:
         else:
             self.log("Portal 假在线升级结果：重认证未执行，退回等待")
         ok = outcome.network_ok is True
+        if ok:
+            self._reset_degraded_escalation()
         if not ok:
-            delay = max(delay, float(self.policy.degraded_escalation_backoff))
-            self.log("Portal 假在线升级后公网仍未恢复，退避 %g 秒再检查" % delay)
+            if self._disconnect_pending():
+                # Keep confirming at the short cadence so the second tier
+                # can fire ~60 s later instead of after the long backoff.
+                delay = 30.0
+                self.log("Portal 假在线第一档后公网仍未恢复，30 秒后复核；"
+                         "再连续 %d 轮假在线将升级第二档断开重登"
+                         % max(1, int(self.policy.degraded_disconnect_rounds)))
+            else:
+                delay = max(delay, float(self.policy.degraded_escalation_backoff))
+                self.log("Portal 假在线升级后公网仍未恢复，退避 %g 秒再检查" % delay)
+        return outcome, ok, outcome.detail, delay
+
+    def _disconnect_relogin(self, outcome, delay):
+        # One disconnect + relogin per outage, whatever the result: a
+        # failed attempt must not turn into repeated session kicks.
+        self._disconnect_done = True
+        self.log("Portal 假在线第一档后仍连续 %d 轮，升级第二档："
+                 "核验后断开会话并重新登录（含验证码）"
+                 % self._degraded_post_rounds)
+        renewed = None
+        try:
+            renewed = self.ops.disconnect_relogin()
+        except Exception as exc:
+            self.log("Portal 假在线第二档未完成（%s）" % type(exc).__name__)
+        if isinstance(renewed, RepairResult):
+            outcome = renewed
+            delay = self._repair_delay(renewed)
+            self.log("Portal 假在线第二档结果：%s（%s）" % (
+                "已提交登录" if not renewed.no_login_sent else "未提交登录",
+                renewed.detail))
+        else:
+            self.log("Portal 假在线第二档结果：断开重登未执行"
+                     "（安全核验未通过、冷却中或未找到断开入口）")
+        ok = outcome.network_ok is True
+        if ok:
+            self._reset_degraded_escalation()
+        if not ok:
+            delay = max(delay, float(self.policy.degraded_disconnect_backoff))
+            self.log("Portal 假在线第二档后公网仍未恢复，退避 %g 秒，"
+                     "停止自动断开重登，需人工处理" % delay)
         return outcome, ok, outcome.detail, delay
 
     def _repair_delay(self, result):
@@ -598,20 +659,39 @@ class RecoveryController:
                 delay = self._repair_delay(outcome)
                 if ok:
                     self._reset_degraded_escalation()
-                elif self._is_degraded_no_login(outcome):
-                    self._degraded_rounds += 1
-                    needed = max(1, int(self.policy.degraded_escalation_rounds))
-                    self.log("Portal 假在线连续第 %d/%d 轮"
-                             "（已在线但公网未通、未提交登录）"
-                             % (self._degraded_rounds, needed))
-                    if self._degraded_rounds >= needed:
-                        if not self._degraded_escalated:
+                elif (self._is_degraded_no_login(outcome)
+                      or (self._degraded_escalated
+                          and outcome.auth_ok is True
+                          and outcome.network_ok is False
+                          and not outcome.needs_user)):
+                    if not self._degraded_escalated:
+                        self._degraded_rounds += 1
+                        needed = max(1, int(self.policy.degraded_escalation_rounds))
+                        self.log("Portal 假在线连续第 %d/%d 轮"
+                                 "（已在线但公网未通、未提交登录）"
+                                 % (self._degraded_rounds, needed))
+                        if self._degraded_rounds >= needed:
                             outcome, ok, detail, delay = self._escalate_degraded(
                                 outcome, delay)
+                    elif self._disconnect_pending():
+                        self._degraded_post_rounds += 1
+                        needed = max(
+                            1, int(self.policy.degraded_disconnect_rounds))
+                        self.log("Portal 假在线第一档后连续第 %d/%d 轮"
+                                 % (self._degraded_post_rounds, needed))
+                        if self._degraded_post_rounds >= needed:
+                            outcome, ok, detail, delay = \
+                                self._disconnect_relogin(outcome, delay)
                         else:
-                            delay = max(
-                                delay,
-                                float(self.policy.degraded_escalation_backoff))
+                            delay = 30.0
+                    elif self._disconnect_done:
+                        delay = max(
+                            delay,
+                            float(self.policy.degraded_disconnect_backoff))
+                    else:
+                        delay = max(
+                            delay,
+                            float(self.policy.degraded_escalation_backoff))
                 else:
                     self._reset_degraded_escalation()
                 if not ok:

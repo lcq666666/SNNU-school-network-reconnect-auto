@@ -42,6 +42,10 @@ class _Page(HTMLParser):
         self.owners = []
         self.rows = []
         self.row = None
+        self.forms = []
+        self.links = []
+        self._form = None
+        self._link = None
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
@@ -49,6 +53,16 @@ class _Page(HTMLParser):
             self.owners.append(values.get("value") or "")
         if tag == "iframe":
             self.frames.append(values.get("src", ""))
+        if tag == "form":
+            self._form = {"action": values.get("action", ""),
+                          "method": (values.get("method") or "get").lower(),
+                          "inputs": {}, "text": []}
+        if tag == "input" and self._form is not None and values.get("name"):
+            self._form["inputs"][values["name"]] = values.get("value") or ""
+            if values.get("value"):
+                self._form["text"].append(values["value"])
+        if tag == "a" and values.get("href"):
+            self._link = {"href": values["href"], "text": []}
         if tag == "tr":
             self._finish_row()
             self.row = []
@@ -56,6 +70,12 @@ class _Page(HTMLParser):
     def handle_endtag(self, tag):
         if tag in ("tr", "table", "tbody", "tfoot", "thead"):
             self._finish_row()
+        if tag == "form" and self._form is not None:
+            self.forms.append(self._form)
+            self._form = None
+        if tag == "a" and self._link is not None:
+            self.links.append(self._link)
+            self._link = None
 
     def _finish_row(self):
         if self.row is not None:
@@ -66,6 +86,47 @@ class _Page(HTMLParser):
         self.text.append(data)
         if self.row is not None:
             self.row.append(data)
+        if self._form is not None:
+            self._form["text"].append(data)
+        if self._link is not None:
+            self._link["text"].append(data)
+
+
+_DISCONNECT_HINTS = ("logout", "offline", "disconnect", "logoff",
+                     "断开", "注销", "下线", "退出登录")
+
+
+def find_disconnect_target(body, base):
+    """Locate the Portal disconnect form/link on the status page.
+
+    The endpoint is discovered from the page the user would click, never
+    guessed: only same-host /snnuportal/ targets whose action, href or
+    visible text says disconnect/logout qualify.  Returns
+    (method, url, data) or None.
+    """
+    if not body:
+        return None
+    page = _Page()
+    page.feed(body)
+    candidates = []
+    for form in page.forms:
+        candidates.append((form["method"], form["action"],
+                           " ".join(form["text"]), form["inputs"]))
+    for link in page.links:
+        candidates.append(("get", link["href"], " ".join(link["text"]), {}))
+    for method, target, text, data in candidates:
+        haystack = (target + " " + text).casefold()
+        if not any(hint in haystack for hint in _DISCONNECT_HINTS):
+            continue
+        url = urljoin(base + "/snnuportal/userstatus.jsp", target)
+        parsed = urlsplit(url)
+        if (parsed.scheme != "http" or parsed.hostname != "202.117.144.205"
+                or parsed.port not in (None, 80, 8601, 8602)
+                or not parsed.path.startswith("/snnuportal/")
+                or parsed.username is not None or parsed.password is not None):
+            continue
+        return (method if method in ("get", "post") else "get"), url, dict(data)
+    return None
 
 
 def _read(session, url):
@@ -163,11 +224,15 @@ def _identity_matches(session, base, wifi, mac, account, log=lambda message: Non
 def reset_wireless_session(*, session, wifi, mac, account, journal, primary_ready,
                            relogin, enabled=False, cancelled=lambda: False,
                            clock=time.time, log=lambda message: None, expected_port=None,
-                           operator=None, reset_interval=RESET_INTERVAL):
+                           operator=None, reset_interval=RESET_INTERVAL,
+                           disconnect_first=False):
     """Return the relogin result, or None when renewal cannot be safely attempted.
 
     The caller owns the single recovery worker. A second thread is refused here.
-    Reserve before a non-disruptive login attempt. Never send a logout request.
+    Reserve before the login attempt.  By default this never sends a logout
+    request; ``disconnect_first`` (second tier, explicitly enabled by the
+    user) disconnects the identity-verified stale session first, using the
+    disconnect entry discovered on the status page, then relogs in.
     """
     if not enabled or cancelled() or not _LOCK.acquire(blocking=False):
         return None
@@ -200,7 +265,7 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
                 or transport.source_ip != wifi.source_ip):
             log("无线会话恢复：Portal 会话未绑定当前 Wi-Fi 接口，保留现有会话")
             return None
-        from campus_reconnect import resolve_port, portal_base
+        from campus_reconnect import normalize_account, resolve_port, portal_base
         port, _ = resolve_port(session, None)
         if port not in (8601, 8602) or (expected_port is not None and port != expected_port):
             log("无线会话恢复：Portal 端口核对未通过，保留现有会话")
@@ -220,7 +285,45 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
         operation_timeout(1, reserve=15)
         record = {"last_attempt": now, "stage": "reserved", "if_index": wifi.if_index}
         atomic_json(journal, record)
-        log("无线公网未恢复，身份复核通过，尝试无注销重认证")
+        if disconnect_first:
+            if cancelled():
+                return None
+            body = _read(session, base + "/snnuportal/userstatus.jsp")
+            target = find_disconnect_target(body, base)
+            if target is None:
+                log("无线会话第二档：状态页未找到可信的断开入口，"
+                    "不猜测端点，保留现有会话并需人工处理")
+                return None
+            method, url, data = target
+            log("无线公网未恢复，身份复核通过，第二档先断开假死会话再重新登录")
+            try:
+                if method == "post":
+                    response = session.post(url, data=data, timeout=(3, 8),
+                                            allow_redirects=False)
+                else:
+                    response = session.get(url, timeout=(3, 8),
+                                           allow_redirects=False)
+                try:
+                    log("无线会话第二档：断开请求已提交（HTTP %d）"
+                        % response.status_code)
+                finally:
+                    response.close()
+            except Exception as exc:
+                log("无线会话第二档：断开请求失败（%s），仍尝试重新登录"
+                    % type(exc).__name__)
+            atomic_json(journal, dict(record, stage="disconnected"))
+            after = _read(session, base + "/snnuportal/userstatus.jsp")
+            from campus_reconnect import parse_status_page
+            status = parse_status_page(after or "")
+            if normalize_account(getattr(status, "account", None)) == \
+                    normalize_account(account):
+                log("无线会话第二档：断开后状态页仍显示在线，继续重新登录")
+            else:
+                log("无线会话第二档：断开后状态页不再显示本账号在线")
+            if cancelled():
+                return None
+        else:
+            log("无线公网未恢复，身份复核通过，尝试无注销重认证")
         if cancelled():
             return None
         result = relogin()
