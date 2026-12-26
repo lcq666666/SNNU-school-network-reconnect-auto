@@ -2826,7 +2826,19 @@ class TrayApp:
                                      MODE_TEXT.get(self.state["mode"], "?"),
                                      tray_mode_label(self._current_mode()))
 
+    def _touch_progress(self) -> None:
+        """Record worker progress inside a long round.
+
+        The external heartbeat publisher only republishes while the worker
+        heartbeat is within HEARTBEAT_PUBLISH_MAX_WORKER_AGE; a degraded
+        round (collection + several 25s PowerShell timeouts + recovery)
+        can exceed that window, so sub-steps must refresh progress or the
+        guard kills a live process (2026-12-26 soak).
+        """
+        self._heartbeat = time.monotonic()
+
     def set_state(self, mode, detail="", notify=None):
+        self._touch_progress()
         prev = self.state["mode"]
         self.state["mode"] = mode
         self.state["detail"] = detail
@@ -3340,6 +3352,7 @@ class TrayApp:
         if self.config.get("lifeline_enabled", False):
             self._lifeline_was_enabled = True
             observation = self._observe_snapshot()
+            self._touch_progress()
             if observation is not None and observation.trusted:
                 # 在线守护走独立恢复调度，但两条物理链路仍要独立验证。
                 # 不推进 failover、不执行路由/认证计划，UU 仍由守护链路负责。
@@ -3348,8 +3361,11 @@ class TrayApp:
                     now, observation.snapshot, trusted=True,
                     result=TickResult(at=now, mode=FailoverMode.MONITOR,
                                       state=self.failover.manager.state))
+            self._touch_progress()
             self._remote_poll(now)
+            self._touch_progress()
             self._lifeline_tick()
+            self._touch_progress()
             next_tick = self._next_probe_time(now)
             window = getattr(self, "_campus_window", None)
             if window and window.expires_at and now < window.expires_at:
@@ -6944,6 +6960,26 @@ def main(argv=None) -> int:
         write_heartbeat(active=True, version=__version__)
     except Exception:
         pass
+    # Cold start (Qt/credentials/controller) can take >120s on a loaded
+    # machine, longer than the guard launch grace; the supervisor's
+    # heartbeat publisher only starts near the end of main().  Publish
+    # from a bounded startup thread until then so the guard does not
+    # retire a still-initialising instance (2026-12-26 soak: second
+    # launch at grace expiry).  Bounded so a hung init is still caught.
+    _startup_hb_stop = threading.Event()
+
+    def _startup_heartbeat():
+        deadline = time.monotonic() + 300.0
+        while not _startup_hb_stop.wait(10.0):
+            if time.monotonic() > deadline:
+                return
+            try:
+                write_heartbeat(active=True, version=__version__)
+            except Exception:
+                pass
+
+    threading.Thread(target=_startup_heartbeat, daemon=True,
+                     name="campus-startup-heartbeat").start()
     old_command = get_autostart_command()
     candidates = [SCRIPT_DIR / "tray_config.json"]
     previous = previous_install_directory(old_command)
@@ -7047,6 +7083,7 @@ def main(argv=None) -> int:
         except Exception:
             log.warning("远程保障接线失败：\n%s", traceback.format_exc())
     app.start_supervisor()
+    _startup_hb_stop.set()
     # V0.3 P7：启动时的崩溃恢复与就绪自检放到后台线程（含只读观察，可能耗时数十秒）。
     threading.Thread(target=app.startup_route_recovery,
                      name="campus-recovery", daemon=True).start()
