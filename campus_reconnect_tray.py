@@ -2437,7 +2437,7 @@ class TrayApp:
         if ops is None:
             from tools import netdiag
 
-            ops = build_windows_remote_ops(netdiag.PowerShellRunner())
+            ops = build_windows_remote_ops(netdiag.PowerShellRunner(timeout=20))
         self._remote_ops = ops
         cfg = self.get_config()
         self.remote = RemoteSafetyGuard(
