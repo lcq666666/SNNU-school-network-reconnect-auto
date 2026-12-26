@@ -27,7 +27,7 @@ def _markers(root, folder, role, pid):
         matches = [p for p in entries if p.name.startswith(f"{kind}_log_{role}_")
                    and p.name.endswith(f"_{pid}.slog")]
         if len(matches) != 1:
-            raise ValueError("missing or ambiguous session logs")
+            raise ValueError("missing or ambiguous session logs: %s/%s" % (folder, kind))
         stat = matches[0].stat()
         markers.append((matches[0].name, stat.st_size, stat.st_mtime_ns))
     return tuple(markers)
@@ -39,12 +39,15 @@ def capture():
     info = {}
     pids, client, service, other, udp = evidence(details=info)
     if len(pids) != 1 or len(info["servers"]) != 1 or not info["tcp"]:
-        raise ValueError("incomplete UU sample")
+        raise ValueError("incomplete UU sample: pids=%d servers=%d tcp=%s" % (len(pids), len(info["servers"]), bool(info["tcp"])))
     pid, server = next(iter(pids)), next(iter(info["servers"]))
     rc, output, _ = PowerShellRunner(timeout=4).run(
         "uu_window", f"Get-Process -Id {pid} -ErrorAction Stop | "
         "Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object Id,Path,Responding | ConvertTo-Json -Compress")
-    row = json.loads(output)
+    try:
+        row = json.loads(output)
+    except ValueError:
+        raise ValueError("uu window json invalid rc=%s" % rc)
     if (rc or row["Id"] != pid or type(row["Responding"]) is not bool
             or not row["Path"]):
         raise ValueError("unknown window")
@@ -124,7 +127,7 @@ class SessionMonitor:
         except Exception as exc:
             self.reset()
             self.detail = "采集不完整，保留进程"
-            note = f"{self.detail}（{type(exc).__name__}）"
+            note = f"{self.detail}（{type(exc).__name__}：{str(exc)[:120]}）"
             result = None
         # 同因重复降噪：异常类型轮换（ValueError/TimeoutExpired 等）
         # 不应每轮刷日志；detail 不变且距上次记录不足 300 秒则省略。

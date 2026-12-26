@@ -4161,7 +4161,8 @@ class TrayApp:
             self.log.info("[自动准备] %s", result.message)
         except Exception as exc:
             self._automatic_setup_message = "联网保护准备未完成，将在后台重试"
-            self.log.warning("[自动准备] 本轮未完成：%s", type(exc).__name__)
+            self.log.warning("[自动准备] 本轮未完成：%s：%s",
+                             type(exc).__name__, str(exc)[:200])
         finally:
             keeper.set()
             self._repair_busy.clear()

@@ -1101,19 +1101,56 @@ def collect(runner: Any, *, target_ssid: str = DEFAULT_TARGET_SSID,
     """执行全部只读诊断项并汇总（单项失败不影响其他项）。"""
     errors: List[Dict[str, str]] = []
     executed: List[str] = []
+    _cache: Dict[str, Any] = {}
+
+    # v0.13.19：独立命令并行预取（4 路）。此前约 18 条 PowerShell 串行，
+    # 慢机单轮数十秒；结果按原顺序回放，executed/errors 顺序不变。
+    # remote_tcp/remote_udp 依赖 PID，仍在进程结果后执行。
+    _prefetch = ("adapters", "cim_adapters", "ip_interfaces", "ip_addresses",
+                 "dns_servers", "default_routes", "egress_v4", "egress_v6",
+                 "wifi_interfaces", "connection_profiles",
+                 "advanced_properties", "power_management", "remote_processes",
+                 "sleep_states", "winlogon", "run_entries")
+
+    def _fetch(name: str):
+        try:
+            rc, out, err = runner.run(name, COMMANDS[name])
+            return name, (int(rc), str(out), str(err)), None
+        except Exception as exc:
+            return name, None, exc
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            _fetched = dict((name, (reply, exc)) for name, reply, exc
+                            in pool.map(_fetch, _prefetch))
+    except Exception:
+        _fetched = {}
 
     def _call(name: str, pids: Optional[Sequence[int]] = None):
+        if not pids and name in _cache:
+            return _cache[name]
         script = COMMANDS[name]
         if pids:
             script = script.replace("{pids}", ",".join(str(p) for p in pids))
         executed.append(name)
-        try:
-            rc, out, err = runner.run(name, script)
-            rc, out, err = int(rc), str(out), str(err)
-        except Exception as exc:
-            errors.append({"command": name,
-                           "error": "%s: %s" % (type(exc).__name__, exc)})
-            return None
+        if not pids and name in _fetched:
+            reply, exc = _fetched.pop(name)
+            if exc is not None:
+                errors.append({"command": name,
+                               "error": "%s: %s" % (type(exc).__name__, exc)})
+                _cache[name] = None
+                return None
+            rc, out, err = reply
+        else:
+            try:
+                rc, out, err = runner.run(name, script)
+                rc, out, err = int(rc), str(out), str(err)
+            except Exception as exc:
+                errors.append({"command": name,
+                               "error": "%s: %s" % (type(exc).__name__, exc)})
+                if not pids:
+                    _cache[name] = None
+                return None
         if rc != 0 and not out.strip():
             errors.append({"command": name,
                            "error": ((err or out) or ("返回码 %s" % rc)).strip()[:300]})
@@ -1122,6 +1159,8 @@ def collect(runner: Any, *, target_ssid: str = DEFAULT_TARGET_SSID,
             errors.append({"command": name,
                            "error": "命令返回码 %s 但有有效输出（非终止错误，已采用）：%s"
                                     % (rc, (err or "").strip()[:200])})
+        if not pids:
+            _cache[name] = (rc, out, err)
         return rc, out, err
 
     def _out(name: str, pids: Optional[Sequence[int]] = None) -> Optional[str]:
@@ -1297,6 +1336,15 @@ class PowerShellRunner:
             parts.append("try { $snapshot.%s=@(%s) } catch { %s }" % (name, query, failure))
         parts.append("$snapshot | ConvertTo-Json -Depth 6 -Compress")
         rc, output, error = self._execute("; ".join(parts))
+        if rc and error.startswith("TimeoutExpired:"):
+            # 慢机 PowerShell 冷启动可超过 10 秒预算：同脚本以双倍超时
+            # 重试一次，避免整轮采集失败进入降级（v0.13.18）。
+            original = self.timeout
+            try:
+                self.timeout = original * 2
+                rc, output, error = self._execute("; ".join(parts))
+            finally:
+                self.timeout = original
         if rc:
             reason = "查询超时" if error.startswith("TimeoutExpired:") else f"退出码 {rc}"
             raise RuntimeError(f"网络采集查询失败：批量查询（{reason}）")

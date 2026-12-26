@@ -157,3 +157,13 @@ def test_batch_runner_missing_field_is_error(monkeypatch):
     replies = runner.remote_batch(False)
     assert replies["remote_tcp"][0] == 1
     assert "缺字段" in replies["remote_tcp"][2]
+
+
+def test_state_aba_switchback_not_suppressed():
+    now = [0.0]
+    flt = RepeatedLogFilter(clock=lambda: now[0])
+    assert flt.filter(_record("状态 -> online（公网正常）"))
+    now[0] = 10.0
+    assert flt.filter(_record("状态 -> reconnecting（采集失败）"))
+    now[0] = 20.0
+    assert flt.filter(_record("状态 -> online（公网正常）"))
