@@ -199,6 +199,7 @@ def test_reset_degraded_wifi_passes_operator_and_clamped_cooldown(monkeypatch, t
         _repair_standby_wifi=lambda *a, **kw: None,
         log=SimpleNamespace(info=lambda *a: None, warning=lambda *a: None),
     )
+    app._verify_fresh = lambda req: app._build_path_verifier().verify(req)
     monkeypatch.setattr(tray, "direct_session", fake_session)
     monkeypatch.setattr(tray, "get_credentials", lambda: ("123456", "pw"))
     monkeypatch.setattr(tray, "data_directory", lambda: tmp_path)
@@ -280,6 +281,7 @@ def test_reset_degraded_wifi_tunnel_checks_physical_route(monkeypatch, tmp_path,
         _repair_standby_wifi=lambda *a, **kw: None,
         log=SimpleNamespace(info=lambda *a: None, warning=lambda *a: None),
     )
+    app._verify_fresh = lambda req: app._build_path_verifier().verify(req)
     monkeypatch.setattr(tray, "direct_session", fake_session)
     monkeypatch.setattr(tray, "get_credentials", lambda: ("123456", "pw"))
     monkeypatch.setattr(tray, "data_directory", lambda: tmp_path)
@@ -345,6 +347,7 @@ def test_reset_degraded_wifi_relogin_blocks_when_post_guard_fails(monkeypatch, t
             repairs.append(post_guard) or SimpleNamespace(ok=True, repair=None)),
         log=SimpleNamespace(info=lambda *a: None, warning=lambda *a: None),
     )
+    app._verify_fresh = lambda req: app._build_path_verifier().verify(req)
     monkeypatch.setattr(tray, "direct_session", fake_session)
     monkeypatch.setattr(tray, "get_credentials", lambda: ("123456", "pw"))
     monkeypatch.setattr(tray, "data_directory", lambda: tmp_path)

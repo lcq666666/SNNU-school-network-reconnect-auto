@@ -290,6 +290,7 @@ def test_active_wifi_reset_requires_two_bound_failure_rounds_and_exact_identity(
         log=SimpleNamespace(info=lambda message: None,
                             warning=lambda message: None),
     )
+    app._verify_fresh = lambda req: app._build_path_verifier().verify(req)
     monkeypatch.setattr(tray, "direct_session", direct_session)
     monkeypatch.setattr(tray, "get_credentials", lambda: ("123456", "test-password"))
     monkeypatch.setattr(tray, "data_directory", lambda: tmp_path)

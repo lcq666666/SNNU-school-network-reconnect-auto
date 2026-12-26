@@ -117,6 +117,7 @@ def test_cable_still_connected(monkeypatch, tmp_path, ssid, allowed, permission,
     app = NS(get_config=lambda: cfg, _cancelled=lambda: False, log=Mock(), notify=Mock(),
              snapshot_source=Mock(), _build_path_verifier=lambda: NS(
                  verify=lambda path: good if path is wifi or recovered else bad))
+    app._verify_fresh = lambda req: app._build_path_verifier().verify(req)
     monkeypatch.setattr(tray.engine, "LOG_DIR", tmp_path)
     monkeypatch.setattr(tray.engine, "_load_adapters_config", lambda: {})
     monkeypatch.setattr(tray.engine, "wifi_interfaces", lambda: [NS(name="wifi", profile=ssid, ssid=ssid)])
