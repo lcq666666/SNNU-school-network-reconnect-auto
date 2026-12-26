@@ -39,10 +39,10 @@ def test_state_change_logged_immediately():
     # mode 变化立即写
     assert flt.filter(_record("状态 -> reconnecting（公网校验通过）")) is True
     clock.advance(10)
-    # detail 变化立即写
+    # v0.13.17：同状态 detail 轮换合并，窗口内不重复写
     assert flt.filter(
         _record("状态 -> reconnecting（Portal 已在线但公网探测仍未通过）")
-    ) is True
+    ) is False
 
 
 def test_periodic_summary_with_suppressed_count():
@@ -50,13 +50,13 @@ def test_periodic_summary_with_suppressed_count():
     flt = RepeatedLogFilter(clock=clock)
     msg = "状态 -> online（公网校验通过）"
     assert flt.filter(_record(msg)) is True
-    for _ in range(29):
+    for _ in range(59):
         clock.advance(10)
         assert flt.filter(_record(msg)) is False
-    clock.advance(10)  # 距首条 300 秒，窗口到期
+    clock.advance(10)  # 距首条 600 秒，窗口到期（v0.13.17）
     record = _record(msg)
     assert flt.filter(record) is True
-    assert "此前同因重复 29 次已省略" in record.getMessage()
+    assert "此前同因重复 59 次已省略" in record.getMessage()
 
 
 def test_routine_lines_normalize_numbers_and_use_long_window():

@@ -404,11 +404,19 @@ class RemoteSafetyGuard:
         self.last_readiness: Optional[ReadinessReport] = None
         self.probe_count = 0
         self.defer_count = 0
+        #: 连续探测失败次数（v0.13.17 退避：慢机 PowerShell 反复超时时
+        #: 拉长探测间隔，避免每 30 秒烧一轮子进程；成功即清零）。
+        self._probe_failures = 0
 
     # ---- 探测 ---- #
     def probe_due(self, now: float) -> bool:
-        return self.ops is not None and (self._last_probe_at is None
-                                        or now - self._last_probe_at >= self.probe_interval)
+        if self.ops is None:
+            return False
+        if self._last_probe_at is None:
+            return True
+        # 失败退避：间隔按 2^n 放大，上限 8 倍（30s→240s）。
+        interval = self.probe_interval * min(8, 2 ** self._probe_failures)
+        return now - self._last_probe_at >= interval
 
     def poll(self, now: float) -> RemoteStatus:
         """按 ``probe_interval`` 节流地执行一次**轻量**探测并更新状态。
@@ -423,6 +431,10 @@ class RemoteSafetyGuard:
             probe = self.ops.probe()
         except Exception as exc:                       # 探测故障不得上抛
             probe = RemoteProbe(error="%s: %s" % (type(exc).__name__, exc))
+        if probe.error:
+            self._probe_failures += 1
+        else:
+            self._probe_failures = 0
         return self.observe(probe, now)
 
     def observe(self, probe: RemoteProbe, now: float) -> RemoteStatus:
@@ -1005,6 +1017,8 @@ def build_windows_remote_ops(runner: Any, *,
                 return ""
             return out
 
+        if hasattr(runner, "remote_batch"):
+            return _probe_batch(with_readiness)
         processes = netdiag.parse_remote_processes(_run("remote_processes", critical=True))
         pids = [row["pid"] for row in processes if row.get("pid")]
         ports: List[Dict[str, Any]] = []
@@ -1023,6 +1037,41 @@ def build_windows_remote_ops(runner: Any, *,
                     probe.sleep_states[key] = plan[key]
             probe.auto_logon = netdiag.parse_winlogon(_run("winlogon"))
             probe.run_entries = netdiag.parse_run_entries(_run("run_entries"))
+        return probe
+
+    def _probe_batch(with_readiness: bool) -> RemoteProbe:
+        """单次 PowerShell 批量探测（v0.13.17），语义与逐条路径一致。"""
+        errors: List[str] = []
+        try:
+            replies = runner.remote_batch(with_readiness)
+        except Exception as exc:
+            return RemoteProbe(error="remote_batch 失败（%s: %s）"
+                               % (type(exc).__name__, exc))
+
+        def _out(name: str, *, critical: bool = False) -> str:
+            rc, out, err = replies.get(name, (1, "", "缺失"))
+            if rc != 0:
+                if critical:
+                    errors.append("%s 失败（%s）"
+                                  % (name, (err or "").strip() or "exit %d" % rc))
+                return ""
+            return out or ""
+
+        processes = netdiag.parse_remote_processes(
+            _out("remote_processes", critical=True))
+        ports = netdiag.parse_tcp_ports(_out("remote_tcp", critical=True))
+        udp = netdiag.parse_udp_ports(_out("remote_udp", critical=True))
+        probe = RemoteProbe(clients=processes, ports=ports, udp_endpoints=udp,
+                            error="；".join(errors))
+        if with_readiness:
+            probe.sleep_states = netdiag.parse_powercfg(_out("sleep_states"))
+            plan = netdiag.parse_powercfg(_out("power_plan"))
+            for key in ("sleep_timeout_ac", "sleep_timeout_dc",
+                        "hibernate_timeout_ac", "hibernate_timeout_dc"):
+                if key in plan:
+                    probe.sleep_states[key] = plan[key]
+            probe.auto_logon = netdiag.parse_winlogon(_out("winlogon"))
+            probe.run_entries = netdiag.parse_run_entries(_out("run_entries"))
         return probe
 
     return RemoteOps(

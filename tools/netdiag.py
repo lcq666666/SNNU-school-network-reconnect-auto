@@ -1318,6 +1318,87 @@ class PowerShellRunner:
                        LinkSpeed=row.get("TransmitLinkSpeed"), PNPDeviceID=row.get("PnPDeviceID"))
         return {name: (0, json.dumps(values[name]), "") for name in names}
 
+    def remote_batch(self, with_readiness: bool = False):
+        """远控探测单次 PowerShell 批量（v0.13.17）。
+
+        原路径 remote_processes/remote_tcp/remote_udp（+就绪 4 项）逐条
+        启动 PowerShell、各 25 秒超时串行，慢机一轮最长 75~175 秒且每
+        30 秒探测周期反复烧 CPU。批量版一次启动：进程→PID→TCP/UDP 在
+        同一进程内完成，子查询各自 try/catch 记录错误，整体只受一次
+        runner 超时约束。返回 {name: (rc, output, error)}，output 为
+        JSON 文本（powercfg 两项为原始文本），与逐条路径同构。
+        """
+        def _strip(name):
+            script = COMMANDS.get(name) or READINESS_COMMANDS[name]
+            return script.rsplit("| ConvertTo-Json", 1)[0].strip()
+
+        names = ["remote_processes", "remote_tcp", "remote_udp"]
+        if with_readiness:
+            names += ["sleep_states", "power_plan", "winlogon", "run_entries"]
+        for name in names:
+            query = _strip(name).replace("@({pids})", "$pids")
+            assert_read_only(query)
+            self.commands.append((name, query))
+        proc_q = _strip("remote_processes")
+        tcp_q = _strip("remote_tcp").replace("@({pids})", "$pids")
+        udp_q = _strip("remote_udp").replace("@({pids})", "$pids")
+        parts = [
+            "$ErrorActionPreference='Stop'",
+            "$snapshot=@{}; $errors=@{}",
+            "try { $procs=@(%s) } catch { $procs=@(); "
+            "$errors.remote_processes=[string]$_.Exception.Message }" % proc_q,
+            "$snapshot.remote_processes=$procs",
+            "$pids=@($procs | ForEach-Object { $_.Id })",
+            "if ($pids.Count -gt 0) {"
+            " try { $snapshot.remote_tcp=@(%s) } catch { $snapshot.remote_tcp=@();"
+            " $errors.remote_tcp=[string]$_.Exception.Message };"
+            " try { $snapshot.remote_udp=@(%s) } catch { $snapshot.remote_udp=@();"
+            " $errors.remote_udp=[string]$_.Exception.Message }"
+            " } else { $snapshot.remote_tcp=@(); $snapshot.remote_udp=@() }"
+            % (tcp_q, udp_q),
+        ]
+        if with_readiness:
+            parts += [
+                "try { $snapshot.sleep_states=[string](powercfg /a | Out-String) }"
+                " catch { $snapshot.sleep_states='';"
+                " $errors.sleep_states=[string]$_.Exception.Message }",
+                "try { $snapshot.power_plan=[string](powercfg /query | Out-String) }"
+                " catch { $snapshot.power_plan='';"
+                " $errors.power_plan=[string]$_.Exception.Message }",
+                "try { $snapshot.winlogon=@(%s) } catch { $snapshot.winlogon=@();"
+                " $errors.winlogon=[string]$_.Exception.Message }"
+                % _strip("winlogon"),
+                "try { $snapshot.run_entries=@(%s) } catch {"
+                " $snapshot.run_entries=@();"
+                " $errors.run_entries=[string]$_.Exception.Message }"
+                % _strip("run_entries"),
+            ]
+        parts.append("$snapshot.__errors=$errors")
+        parts.append("$snapshot | ConvertTo-Json -Depth 6 -Compress")
+        rc, output, error = self._execute("; ".join(parts))
+        if rc:
+            detail = error or ("exit %d" % rc)
+            return {name: (rc, "", detail) for name in names}
+        try:
+            values = json.loads(output)
+        except ValueError:
+            return {name: (1, "", "批量结果无法解析") for name in names}
+        if not isinstance(values, dict):
+            return {name: (1, "", "批量结果不完整") for name in names}
+        errors = values.get("__errors") or {}
+        replies = {}
+        for name in names:
+            value = values.get(name)
+            if name in ("sleep_states", "power_plan"):
+                text = value if isinstance(value, str) else ""
+            else:
+                rows = value if isinstance(value, list) else (
+                    [value] if isinstance(value, dict) else [])
+                text = json.dumps(rows)
+            err = str(errors.get(name) or "")
+            replies[name] = (1 if err else 0, text, err)
+        return replies
+
     def _execute(self, script):
         full = _POWERSHELL_PRELUDE + "\n" + script
         from campus_recovery_deadline import operation_timeout

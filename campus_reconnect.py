@@ -297,7 +297,7 @@ class RepeatedLogFilter(logging.Filter):
         r"ACTIVE_PATH_RECOVERED|恢复成功|网络已恢复|守护已拉起|心跳写入失败")
     _DIGITS = re.compile(r"\d+(?:\.\d+)?")
 
-    def __init__(self, state_window: float = 300.0, window: float = 1800.0,
+    def __init__(self, state_window: float = 600.0, window: float = 1800.0,
                  clock=None):
         super().__init__()
         self.state_window = state_window
@@ -315,9 +315,17 @@ class RepeatedLogFilter(logging.Filter):
             return True
         if self._EXEMPT.search(message):
             return True
-        key = (record.levelno, self._DIGITS.sub("#", message))
-        window = self.state_window if message.startswith("状态 ->") \
-            else self.window
+        if message.startswith("状态 ->"):
+            # 状态行按状态名合并（v0.13.17）：同一状态下原因文案轮换
+            # （公网正常/采集失败/UU 不完整…）此前各占一个键、每 300 秒
+            # 各落一条，稳态贴线 ~2 行/分钟。状态名不变则 600 秒一条
+            # 汇总；状态切换键不同，立即落盘。
+            state = message[len("状态 ->"):].split("（", 1)[0].strip()
+            key = (record.levelno, "状态 -> " + state)
+            window = self.state_window
+        else:
+            key = (record.levelno, self._DIGITS.sub("#", message))
+            window = self.window
         now = self._clock()
         with self._lock:
             prev = self._seen.get(key)
@@ -2193,7 +2201,7 @@ def _build_remote_guard(log: logging.Logger, *, defer_failback: bool = True,
     from campus_remote import RemoteSafetyGuard, build_windows_remote_ops
     from tools import netdiag
 
-    ops = build_windows_remote_ops(netdiag.PowerShellRunner())
+    ops = build_windows_remote_ops(netdiag.PowerShellRunner(timeout=20))
     return RemoteSafetyGuard(ops=ops, probe_interval=probe_interval,
                              defer_failback=defer_failback,
                              log=lambda message: log.info("%s", message))
