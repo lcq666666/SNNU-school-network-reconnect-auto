@@ -23,7 +23,7 @@ def test_supervisor_launches_once_then_respects_window_limit(tmp_path):
         lambda: calls.append("launch"),
         heartbeat=tmp_path / guard.HEARTBEAT_FILE,
         clock=lambda: clock[0], stale_after=10, max_restarts=2,
-        restart_window=60)
+        restart_window=60, launch_grace=0)
     assert supervisor.check_once().action == "launched"
     assert supervisor.check_once().action == "launched"
     assert supervisor.check_once().action == "restart_limited"
