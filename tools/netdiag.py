@@ -1396,6 +1396,9 @@ class PowerShellRunner:
                     [value] if isinstance(value, dict) else [])
                 text = json.dumps(rows)
             err = str(errors.get(name) or "")
+            if not err and name not in values:
+                # 缺字段不得判为空闲（远控安全 fail-closed）。
+                err = "批量结果缺字段"
             replies[name] = (1 if err else 0, text, err)
         return replies
 

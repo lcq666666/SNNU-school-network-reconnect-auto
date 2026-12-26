@@ -147,3 +147,13 @@ def test_state_lines_merge_by_state_name():
     assert flt.filter(_record("状态 -> online（公网正常）"))
     now[0] = 601.0
     assert flt.filter(_record("状态 -> reconnecting（公网正常）"))
+
+
+def test_batch_runner_missing_field_is_error(monkeypatch):
+    runner = netdiag.PowerShellRunner(timeout=20)
+    monkeypatch.setattr(
+        runner, "_execute",
+        lambda script: (0, json.dumps({"remote_processes": []}), ""))
+    replies = runner.remote_batch(False)
+    assert replies["remote_tcp"][0] == 1
+    assert "缺字段" in replies["remote_tcp"][2]
