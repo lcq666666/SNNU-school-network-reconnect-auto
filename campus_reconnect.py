@@ -294,7 +294,7 @@ class RepeatedLogFilter(logging.Filter):
     _EXEMPT = re.compile(
         r"升级|断开|重登|重新登录|退避|需人工处理|验证码|门控|第一档|第二档|"
         r"假死|假在线|注销|logoff|登录成功|登录失败|身份变化|世代 +|"
-        r"ACTIVE_PATH_RECOVERED|恢复成功|网络已恢复")
+        r"ACTIVE_PATH_RECOVERED|恢复成功|网络已恢复|守护已拉起|心跳写入失败")
     _DIGITS = re.compile(r"\d+(?:\.\d+)?")
 
     def __init__(self, state_window: float = 300.0, window: float = 1800.0,

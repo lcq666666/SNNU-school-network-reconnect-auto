@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -20,7 +21,19 @@ def atomic_json(path: Path, value) -> None:
             json.dump(value, stream, ensure_ascii=False, indent=2)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(name, path)
+        # Windows: replacing a file another process (guard reading the
+        # heartbeat, AV scan) briefly holds open raises PermissionError.
+        # Retry with backoff instead of dropping the heartbeat write.
+        delay = 0.05
+        for attempt in range(6):
+            try:
+                os.replace(name, path)
+                break
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(delay)
+                delay *= 2
     finally:
         Path(name).unlink(missing_ok=True)
 
