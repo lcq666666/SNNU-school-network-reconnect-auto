@@ -549,6 +549,16 @@ class RecoveryController:
         ok = outcome.network_ok is True
         if ok:
             self._reset_degraded_escalation()
+        if renewed is None and not ok:
+            # First tier never actually ran (safety checks / cooldown /
+            # missing binding): it must not count as a failed renewal
+            # that unlocks the disconnect tier.  Back off and retry the
+            # first tier later instead.
+            self._degraded_escalated = False
+            self._degraded_post_rounds = 0
+            delay = max(delay, float(self.policy.degraded_escalation_backoff))
+            self.log("Portal 假在线第一档未执行，不升级第二档，退避 %g 秒后重试第一档" % delay)
+            return outcome, ok, outcome.detail, delay
         if not ok:
             if self._disconnect_pending():
                 # Keep confirming at the short cadence so the second tier
@@ -563,9 +573,9 @@ class RecoveryController:
         return outcome, ok, outcome.detail, delay
 
     def _disconnect_relogin(self, outcome, delay):
-        # One disconnect + relogin per outage, whatever the result: a
-        # failed attempt must not turn into repeated session kicks.
-        self._disconnect_done = True
+        # One executed disconnect + relogin per outage: a failed attempt
+        # must not turn into repeated session kicks, but an attempt that
+        # never ran (safety abort) does not consume the single chance.
         self.log("Portal 假在线第一档后仍连续 %d 轮，升级第二档："
                  "核验后断开会话并重新登录（含验证码）"
                  % self._degraded_post_rounds)
@@ -583,6 +593,8 @@ class RecoveryController:
         else:
             self.log("Portal 假在线第二档结果：断开重登未执行"
                      "（安全核验未通过、冷却中或未找到断开入口）")
+        if renewed is not None:
+            self._disconnect_done = True
         ok = outcome.network_ok is True
         if ok:
             self._reset_degraded_escalation()

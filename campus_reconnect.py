@@ -999,14 +999,18 @@ class PathVerifier:
                 path, "会话未绑定到指定接口或可能经环境代理（未发请求）", started)
         return session, None
 
-    def verify(self, path: PathVerificationRequest) -> PathVerificationResult:
+    def verify(self, path: PathVerificationRequest,
+               fresh: bool = False) -> PathVerificationResult:
         """完整验证：闸门（百度）+ 交叉站点（≥2）**全部经指定接口**发出。
 
         ``cache_enabled`` 时同键结果在 TTL 内复用、并发同键单飞；
         键含代次，接口/IP/DNS/代次任一变化即不命中。``verify_gate``
         轻量复核不走此缓存。
         """
-        if not self.cache_enabled:
+        if fresh or not self.cache_enabled:
+            # Confirmation rounds before a disruptive recovery action
+            # must be independent measurements, never a cached failure
+            # counted twice.
             return self._verify_uncached(path)
         key = (path.role, path.interface_index, path.source_ip,
                tuple(path.dns_servers), path.network_generation)
