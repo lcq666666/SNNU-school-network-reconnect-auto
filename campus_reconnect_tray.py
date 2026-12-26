@@ -606,8 +606,11 @@ def load_config() -> dict:
     for key in ("lifeline_enabled", "lifeline_reboot_enabled", "lock_after_autologon",
                 "automatic_proxy_enabled", "autologon_prompted"):
         cfg[key] = raw.get(key) if isinstance(raw.get(key), bool) else DEFAULT_CONFIG[key]
-    key = "standby_session_reset_enabled"
-    cfg[key] = raw.get(key, DEFAULT_CONFIG[key]) is True
+    for key in ("standby_session_reset_enabled",
+                "portal_disconnect_relogin_enabled"):
+        # Explicit false must reliably disable the second tier; only a
+        # missing key falls back to the (enabled) default.
+        cfg[key] = raw.get(key, DEFAULT_CONFIG[key]) is True
     from campus_saved_wifi import clean_order
     cfg["backup_wifi_profiles"] = clean_order(raw.get("backup_wifi_profiles"))
     cfg["backup_wifi_disabled"] = [name for name in clean_order(raw.get("backup_wifi_disabled"))
@@ -1079,6 +1082,14 @@ class TrayApp:
             threading.Thread(target=_warm, daemon=True,
                              name="campus-ssl-warm").start()
         return self._path_verifier
+
+    def _verify_fresh(self, request):
+        """Independent (uncached) verification for recovery confirmations."""
+        verifier = self._build_path_verifier()
+        try:
+            return verifier.verify(request, fresh=True)
+        except TypeError:
+            return verifier.verify(request)
 
     def _log_repeated(self, key: str, level: int, message: str,
                       window: float = 300.0) -> bool:
@@ -4533,7 +4544,7 @@ class TrayApp:
                 self.log.info("[无线会话恢复] 缺少接口绑定所需信息，保留现有会话")
                 return None
             stage = "首轮绑定公网验证"
-            first = self._build_path_verifier().verify(request)
+            first = self._verify_fresh(request)
             if not has_confirmed_internet_failure(first):
                 self.log.info("[无线会话恢复] 首轮多目标失败证据不足，保留现有会话")
                 return None
@@ -4572,7 +4583,7 @@ class TrayApp:
                 if fresh_request is None:
                     return False
                 stage = "第二轮绑定公网验证"
-                second = self._build_path_verifier().verify(fresh_request)
+                second = self._verify_fresh(fresh_request)
                 stage = "重建前登录时间预留"
                 from campus_recovery_deadline import seconds_left
                 remaining = seconds_left()
@@ -4832,7 +4843,7 @@ class TrayApp:
             if not voluntary:
                 from campus_session_reset import has_confirmed_internet_failure
                 broken = next((p for p in failed.values() if p.interface_index == egress), None)
-                if not broken or not has_confirmed_internet_failure(self._build_path_verifier().verify(broken)):
+                if not broken or not has_confirmed_internet_failure(self._verify_fresh(broken)):
                     return False, "原出口故障未能再次确认"
                 if check_public()[0] is not False:
                     return False, "系统公网已经恢复或状态未知"
