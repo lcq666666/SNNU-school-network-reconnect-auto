@@ -34,6 +34,11 @@ GUARD_RESTART_WINDOW = 600.0
 #: 拉起后宽限期：新实例冷启动（解包/Qt/凭据）实测可达 70 秒以上才写首个
 #: 心跳；宽限期内不重复拉起，避免重复实例撞单实例互斥体空转。
 GUARD_LAUNCH_GRACE_SECONDS = 120.0
+#: 活进程心跳陈旧上限：降级工况一轮可串行叠加多个 25 秒 PowerShell 超时，
+#: 进展触点仍可能覆盖不到（2026-12-26 13:29 实测心跳陈旧 68.5 秒被杀活
+#: 进程）。判死前复核进程存活：活着只告警不杀，心跳陈旧超过本上限才
+#: retire+拉起，保留真卡死恢复（最迟约本上限 + 轮询间隔）。
+GUARD_ALIVE_STALE_LIMIT_SECONDS = 600.0
 BOOT_EPOCH_TOLERANCE_SECONDS = 15.0
 HEARTBEAT_FUTURE_SKEW_SECONDS = 5.0
 
@@ -225,6 +230,8 @@ class GuardSupervisor:
                  launch_grace: float = GUARD_LAUNCH_GRACE_SECONDS,
                  boot_id: int | None = None,
                  retire: Callable[[Mapping[str, object]], bool] | None = None,
+                 alive_check: Callable[[Mapping[str, object]], bool] | None = None,
+                 alive_stale_limit: float = GUARD_ALIVE_STALE_LIMIT_SECONDS,
                  log: Callable[[str], None] | None = None):
         self.launch = launch
         self.heartbeat = heartbeat_path(heartbeat)
@@ -242,6 +249,9 @@ class GuardSupervisor:
             self.boot_epoch = None
             self.boot_id = int(boot_id)
         self.retire = retire
+        self.alive_check = alive_check
+        self.alive_stale_limit = float(alive_stale_limit)
+        self._alive_stale_pid: object = None
         self.log = log or (lambda message: None)
         self.restarts: list[float] = []
 
@@ -275,6 +285,25 @@ class GuardSupervisor:
             return GuardStatus(True, "starting",
                                "主程序启动宽限期内，等待心跳恢复",
                                len(self.restarts))
+        if (self.alive_check is not None and same_boot
+                and record.get("active") is True and age is not None
+                and age <= self.alive_stale_limit):
+            try:
+                alive = bool(self.alive_check(record))
+            except Exception:
+                alive = False
+            if alive:
+                if self._alive_stale_pid != record.get("pid"):
+                    self._alive_stale_pid = record.get("pid")
+                    self.log(
+                        "守护复核：主程序进程仍存活但心跳陈旧 %.0f 秒，"
+                        "暂不拉起（陈旧上限 %.0f 秒）"
+                        % (age, self.alive_stale_limit))
+                return GuardStatus(
+                    True, "alive_stale",
+                    "主程序进程仍存活，心跳陈旧 %.0f 秒，暂不拉起" % age,
+                    len(self.restarts))
+        self._alive_stale_pid = None
         self.restarts = [stamp for stamp in self.restarts
                          if now - stamp < self.restart_window]
         if len(self.restarts) >= self.max_restarts:
@@ -367,6 +396,38 @@ def _retire_previous(record, executable, heartbeat):
         kernel.CloseHandle(handle)
 
 
+def _process_alive(record, executable) -> bool:
+    """True only if the heartbeat PID is still our live tray process.
+
+    Identity is confirmed the same way as _retire_previous (creation time
+    and image path), so a reused PID does not count as alive.
+    """
+    pid, created = record.get("pid"), record.get("process_created")
+    if type(pid) is not int or pid <= 0 or pid == os.getpid():
+        return False
+    kernel = _process_kernel()
+    # synchronize + query limited information (no terminate right needed)
+    handle = kernel.OpenProcess(0x101000, False, pid)
+    if not handle:
+        return ctypes.get_last_error() == 5  # exists but access denied
+    try:
+        if kernel.WaitForSingleObject(handle, 0) == 0:
+            return False
+        if type(created) is int:
+            actual_created = _process_created(kernel, handle)
+            if actual_created is None or actual_created != created:
+                return False
+        elif created is not None:
+            return False
+        name = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(name))
+        if not kernel.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(size)):
+            return False
+        return os.path.normcase(name.value) == os.path.normcase(executable)
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def run_guard(*, executable: Path | None = None, heartbeat: Path | None = None,
               log: Callable[[str], None] | None = None) -> int:
     """Run the long-lived guard entrypoint used by Task Scheduler."""
@@ -379,17 +440,22 @@ def run_guard(*, executable: Path | None = None, heartbeat: Path | None = None,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
     retire = None
+    alive_check = None
     if os.name == "nt" and getattr(sys, "frozen", False):
         def retire(record):
             return _retire_previous(record, command[0], target)
 
-    GuardSupervisor(launch, heartbeat=target, retire=retire, log=log).run()
+        def alive_check(record):
+            return _process_alive(record, command[0])
+
+    GuardSupervisor(launch, heartbeat=target, retire=retire,
+                    alive_check=alive_check, log=log).run()
     return 0
 
 
 __all__ = [
     "TASK_NAME", "HEARTBEAT_FILE", "GUARD_POLL_SECONDS", "GUARD_STALE_SECONDS",
-    "GUARD_LAUNCH_GRACE_SECONDS",
+    "GUARD_LAUNCH_GRACE_SECONDS", "GUARD_ALIVE_STALE_LIMIT_SECONDS",
     "GUARD_RESTART_LIMIT", "GUARD_RESTART_WINDOW", "GuardStatus", "GuardSupervisor",
     "heartbeat_path", "current_boot_id", "write_heartbeat", "read_heartbeat", "heartbeat_age",
     "build_main_command", "build_guard_command", "register_task", "unregister_task",
