@@ -3328,7 +3328,9 @@ class TrayApp:
         return self._timers.schedule_detection(now, self._interval())
 
     def _probe_tick(self, next_probe: float) -> float:
+        self._touch_progress()
         self._automatic_setup_tick()
+        self._touch_progress()
         now = time.monotonic()
         awake = bool(self.config.get("lifeline_enabled", False) and not self.config.get("paused"))
         if awake != getattr(self, "_sleep_prevention", False):
