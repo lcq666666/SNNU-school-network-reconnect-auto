@@ -211,6 +211,12 @@ WATCHDOG_HEARTBEAT_TIMEOUT = 90.0
 #: V0.3 P7 看门狗：重启频次上限（窗口内），超过转人工处理。
 WATCHDOG_MAX_RESTARTS = 3
 WATCHDOG_RESTART_WINDOW = 1800.0
+#: 独立守护心跳发布：工作线程一轮采集/恢复在降级工况可达数十秒至数分钟
+#: （PowerShell 超时叠加），只在循环开头写心跳会被守护 45 秒阈值误判卡死
+#: 并杀进程重拉（2026-12-26 实测约每 10~15 分钟一次）。发布线程在工作
+#: 线程 240 秒内有进展时续写外部心跳；真正卡死超过该窗口仍会被发现。
+HEARTBEAT_PUBLISH_INTERVAL = 5.0
+HEARTBEAT_PUBLISH_MAX_WORKER_AGE = 240.0
 
 #: V0.3 P7.5-1 三轴观测：快照有效期 / 采集超时 / 采集最小间隔（秒）。
 #: 采集走**独立后台线程**（netdiag 的 PowerShell 只读管道），Tk 主线程不参与；
@@ -835,6 +841,7 @@ class TrayApp:
         self._worker_lock = threading.Lock()
         self._heartbeat = 0.0
         self._external_heartbeat_at = 0.0
+        self._heartbeat_publisher_thread = None
         self._guard_status = "等待守护配置"
         self._repair_busy = threading.Event()
         self._repair_pending = threading.Event()
@@ -2641,11 +2648,38 @@ class TrayApp:
 
     def start_supervisor(self) -> None:
         """启动独立巡检线程（方案 §7.2：独立于主监控线程的恢复机制）。"""
-        if self._supervisor_thread is not None and self._supervisor_thread.is_alive():
-            return
-        self._supervisor_thread = threading.Thread(
-            target=self._supervisor_loop, name="campus-watchdog", daemon=True)
-        self._supervisor_thread.start()
+        if self._supervisor_thread is None or not self._supervisor_thread.is_alive():
+            self._supervisor_thread = threading.Thread(
+                target=self._supervisor_loop, name="campus-watchdog", daemon=True)
+            self._supervisor_thread.start()
+        publisher = getattr(self, "_heartbeat_publisher_thread", None)
+        if publisher is None or not publisher.is_alive():
+            self._heartbeat_publisher_thread = threading.Thread(
+                target=self._heartbeat_publisher_loop,
+                name="campus-heartbeat-publisher", daemon=True)
+            self._heartbeat_publisher_thread.start()
+
+    def _heartbeat_publish_once(self, now_monotonic: float | None = None) -> bool:
+        """工作线程近期有进展时续写外部心跳，返回是否已发布。
+
+        工作线程心跳只在每轮循环开头刷新；一轮长采集/恢复期间由本方法
+        代为续写，避免守护误判。工作线程超过容忍窗口无进展则停发，
+        保留守护对真正卡死的发现能力。
+        """
+        if self.stop_event.is_set() or not self._heartbeat:
+            return False
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        if now - self._heartbeat > HEARTBEAT_PUBLISH_MAX_WORKER_AGE:
+            return False
+        self._write_external_heartbeat()
+        return True
+
+    def _heartbeat_publisher_loop(self) -> None:
+        while not self.stop_event.wait(HEARTBEAT_PUBLISH_INTERVAL):
+            try:
+                self._heartbeat_publish_once()
+            except Exception:
+                pass
 
     def _supervisor_loop(self) -> None:
         while not self.stop_event.wait(WATCHDOG_INTERVAL):
@@ -6904,6 +6938,12 @@ def main(argv=None) -> int:
                 detail = "无法启用单实例保护，监测未启动。请查看日志后重试。"
             _show_startup_error(detail)
         return 1
+    # 已取得单实例互斥体：立即写首个心跳，冷启动长耗时期间守护不再
+    # 重复拉起撞互斥体的空转实例（拉起宽限期为第二道防线）。
+    try:
+        write_heartbeat(active=True, version=__version__)
+    except Exception:
+        pass
     old_command = get_autostart_command()
     candidates = [SCRIPT_DIR / "tray_config.json"]
     previous = previous_install_directory(old_command)

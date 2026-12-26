@@ -31,6 +31,9 @@ GUARD_POLL_SECONDS = 15.0
 GUARD_STALE_SECONDS = 45.0
 GUARD_RESTART_LIMIT = 3
 GUARD_RESTART_WINDOW = 600.0
+#: 拉起后宽限期：新实例冷启动（解包/Qt/凭据）实测可达 70 秒以上才写首个
+#: 心跳；宽限期内不重复拉起，避免重复实例撞单实例互斥体空转。
+GUARD_LAUNCH_GRACE_SECONDS = 120.0
 BOOT_EPOCH_TOLERANCE_SECONDS = 15.0
 HEARTBEAT_FUTURE_SKEW_SECONDS = 5.0
 
@@ -219,6 +222,7 @@ class GuardSupervisor:
                  stale_after: float = GUARD_STALE_SECONDS,
                  max_restarts: int = GUARD_RESTART_LIMIT,
                  restart_window: float = GUARD_RESTART_WINDOW,
+                 launch_grace: float = GUARD_LAUNCH_GRACE_SECONDS,
                  boot_id: int | None = None,
                  retire: Callable[[Mapping[str, object]], bool] | None = None,
                  log: Callable[[str], None] | None = None):
@@ -229,6 +233,8 @@ class GuardSupervisor:
         self.stale_after = float(stale_after)
         self.max_restarts = int(max_restarts)
         self.restart_window = float(restart_window)
+        self.launch_grace = float(launch_grace)
+        self._last_launch_at: float | None = None
         if boot_id is None:
             self.boot_epoch: float | None = current_boot_epoch()
             self.boot_id = int(self.boot_epoch // 60)
@@ -264,6 +270,11 @@ class GuardSupervisor:
             return GuardStatus(True, "stopped", "主程序由用户正常退出")
         if same_boot and record.get("active") is True and age is not None and age <= self.stale_after:
             return GuardStatus(True, "healthy", "主程序心跳正常")
+        if (self._last_launch_at is not None
+                and now - self._last_launch_at < self.launch_grace):
+            return GuardStatus(True, "starting",
+                               "主程序启动宽限期内，等待心跳恢复",
+                               len(self.restarts))
         self.restarts = [stamp for stamp in self.restarts
                          if now - stamp < self.restart_window]
         if len(self.restarts) >= self.max_restarts:
@@ -276,6 +287,7 @@ class GuardSupervisor:
                                    "旧助手进程尚未确认退出", len(self.restarts))
             self.restarts.append(now)
             self.launch()
+            self._last_launch_at = now
         except Exception as exc:  # guard must keep running after a failed launch
             self.log("守护拉起主程序失败（%s）" % type(exc).__name__)
             return GuardStatus(False, "launch_failed", "主程序拉起失败（%s）" % type(exc).__name__,
@@ -377,6 +389,7 @@ def run_guard(*, executable: Path | None = None, heartbeat: Path | None = None,
 
 __all__ = [
     "TASK_NAME", "HEARTBEAT_FILE", "GUARD_POLL_SECONDS", "GUARD_STALE_SECONDS",
+    "GUARD_LAUNCH_GRACE_SECONDS",
     "GUARD_RESTART_LIMIT", "GUARD_RESTART_WINDOW", "GuardStatus", "GuardSupervisor",
     "heartbeat_path", "current_boot_id", "write_heartbeat", "read_heartbeat", "heartbeat_age",
     "build_main_command", "build_guard_command", "register_task", "unregister_task",
