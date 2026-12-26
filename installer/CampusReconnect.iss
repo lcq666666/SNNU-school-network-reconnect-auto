@@ -1,6 +1,6 @@
 ﻿; CampusReconnect standard per-user Windows installer.
 #ifndef MyAppVersion
-  #define MyAppVersion "0.13.17"
+  #define MyAppVersion "0.13.20"
 #endif
 
 #define MyAppName "校园网自动重连助手"

@@ -415,7 +415,7 @@ class RemoteSafetyGuard:
         if self._last_probe_at is None:
             return True
         # 失败退避：间隔按 2^n 放大，上限 8 倍（30s→240s）。
-        interval = self.probe_interval * min(8, 2 ** self._probe_failures)
+        interval = self.probe_interval * (2 ** min(self._probe_failures, 3))
         return now - self._last_probe_at >= interval
 
     def poll(self, now: float) -> RemoteStatus:

@@ -328,6 +328,12 @@ class RepeatedLogFilter(logging.Filter):
             window = self.window
         now = self._clock()
         with self._lock:
+            if message.startswith("状态 ->"):
+                # 仅合并连续同状态：A->B->A 的回切不得被窗口吞掉。
+                last_state = getattr(self, "_last_state_key", None)
+                self._last_state_key = key
+                if last_state is not None and last_state != key:
+                    self._seen.pop(key, None)
             prev = self._seen.get(key)
             if prev is not None and now - prev[0] < window:
                 self._seen[key] = (prev[0], prev[1] + 1)
