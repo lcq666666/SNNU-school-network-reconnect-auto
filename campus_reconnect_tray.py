@@ -4469,9 +4469,23 @@ class TrayApp:
         runner = netdiag.PowerShellRunner(timeout=10)
         observer = NetworkObserver(runner)
 
-        def current_wifi(observation, expected, report):
-            if not getattr(observation, "trusted", False):
+        def current_wifi(observation, expected, report, *, tier1=False):
+            # Gate grading (2026-12-27 20:50 deadlock ruling): identity
+            # facts (trusted snapshot, Wi-Fi index/IP, SSID, healthy
+            # Ethernet carrying traffic, Portal route via another
+            # physical interface) stay hard for both tiers.  Only the
+            # no-logout first tier softens unclassifiable route /
+            # egress mismatch / physical-route mismatch, because every
+            # Portal request is interface-bound and L1 identity-checked
+            # downstream; the disconnect tier keeps them hard.  Every
+            # rejection records its specific sub-condition.
+            def fail(reason):
+                self._wifi_gate_reason = reason
                 return None
+
+            self._wifi_gate_reason = ""
+            if not getattr(observation, "trusted", False):
+                return fail("网络快照不可信")
             snapshot = getattr(observation, "snapshot", None)
             wifi = getattr(snapshot, "wifi", None)
             egress = getattr(getattr(snapshot, "system", None), "egress", None)
@@ -4484,29 +4498,35 @@ class TrayApp:
             route_kind = portal_route_kind(
                 getattr(portal_route, "if_index", None),
                 getattr(wifi, "if_index", None), report.adapters)
-            # 门控①（2026-12-27 三方裁决）：Portal 全局路由走 TUN 不再
-            # 死锁——后续 Portal 交互全部绑 Wi-Fi 接口并做身份核对，
-            # 以绑卡端到端探活为准；走其他物理接口（有线健康承载）
-            # 或无法分类仍禁止自动重登。
-            if (wifi is None or wifi.if_index != expected.if_index
-                    or wifi.source_ip != expected.source_ip
-                    or route_kind not in ("wifi", "tunnel")
-                    or (egress_index is not None and egress_index != wifi.if_index
-                        and not tunnel_egress)
-                    or (egress_index is None and eth is not None
-                        and eth.state is HealthState.HEALTHY)):
-                return None
+            eth_healthy = eth is not None and eth.state is HealthState.HEALTHY
+            if wifi is None:
+                return fail("快照缺少 Wi-Fi 接口")
+            if wifi.if_index != expected.if_index or wifi.source_ip != expected.source_ip:
+                return fail("Wi-Fi 接口或地址已变化")
+            if route_kind == "other":
+                return fail("Portal 路由走其他物理接口")
+            if route_kind not in ("wifi", "tunnel"):
+                if not tier1:
+                    return fail("Portal 路由无法分类（%s）" % route_kind)
+                self.log.info("[无线会话恢复] Portal 路由无法分类（%s），"
+                              "第一档绑卡+身份核对后放行" % route_kind)
+            if egress_index is not None and egress_index != wifi.if_index \
+                    and not tunnel_egress:
+                if eth_healthy:
+                    return fail("有线健康承载公网，禁止自动重登")
+                if not tier1:
+                    return fail("系统出口不是当前 Wi-Fi")
+                self.log.info("[无线会话恢复] 系统出口不是当前 Wi-Fi 且有线未健康，"
+                              "第一档绑卡放行")
+            if egress_index is None and eth_healthy:
+                return fail("出口未知且有线健康承载公网，禁止自动重登")
             if tunnel_egress or route_kind == "tunnel":
-                # TUN/proxy owns the system egress; Portal traffic below is
-                # interface-bound to Wi-Fi, so it bypasses the tunnel.  Log
-                # the suspicion: on 2026-12-25 the user had to close TUN
-                # before the manual disconnect/relogin worked.
                 if not getattr(self, "_tunnel_suspect_logged", False):
                     self.log.info("[无线会话恢复] 检测到 TUN/代理出口，Portal 交互"
                                   "走 Wi-Fi 接口绑定路径绕过隧道")
                     self._tunnel_suspect_logged = True
-                if eth is not None and eth.state is HealthState.HEALTHY:
-                    return None
+                if eth_healthy:
+                    return fail("TUN 出口下有线健康承载公网，禁止自动重登")
                 from campus_physical_route import PhysicalObserver
                 try:
                     phys_observer = PhysicalObserver(observer, runner)
@@ -4518,11 +4538,14 @@ class TrayApp:
                     phys_route = phys_observer.route_lookup("8.8.8.8")
                     phys_idx = getattr(phys_route, "if_index", None)
                 except Exception:
-                    return None
+                    phys_idx = None
                 if phys_idx != wifi.if_index:
-                    return None
+                    if not tier1:
+                        return fail("剔除隧道后物理出口不是当前 Wi-Fi")
+                    self.log.info("[无线会话恢复] 物理出口核对未确认 Wi-Fi，"
+                                  "第一档绑卡+身份核对后放行")
             if engine.wifi_state(wifi.interface)[0] != target_ssid:
-                return None
+                return fail("当前 SSID 不是目标校园网")
             return snapshot, wifi
 
         stage = "活动网卡核对"
@@ -4542,9 +4565,10 @@ class TrayApp:
                 self.log.info("[无线会话恢复] 认证后无线地址已变化，等待新一轮认证")
                 return None
             report = netdiag.collect_health(netdiag.PowerShellRunner(timeout=10))
-            selected = current_wifi(initial, wifi, report)
+            selected = current_wifi(initial, wifi, report, tier1=not disconnect)
             if selected is None:
-                self.log.info("[无线会话恢复] Wi-Fi 不是已确认的活动出口，保留现有会话")
+                self.log.info("[无线会话恢复] 活动出口核对未通过（%s），保留现有会话"
+                              % (getattr(self, "_wifi_gate_reason", "") or "原因未记录"))
                 return None
             snapshot, wifi = selected
             request = path_request_from_snapshot(snapshot, "wifi")
@@ -4579,7 +4603,7 @@ class TrayApp:
                     return False
                 fresh = self.snapshot_source().observe(time.monotonic())
                 current_report = netdiag.collect_health(netdiag.PowerShellRunner(timeout=10))
-                current = current_wifi(fresh, wifi, current_report)
+                current = current_wifi(fresh, wifi, current_report, tier1=not disconnect)
                 if current is None:
                     return False
                 fresh_snapshot, fresh_wifi = current
@@ -4599,9 +4623,17 @@ class TrayApp:
                     self.log.info(f"[无线会话恢复] 已完成第二轮绑定验证，剩余 {remaining:.1f} 秒")
                 from campus_hot_standby import _check_safe_remote, _wifi_ipv6_addresses
                 wifi_ipv6 = _wifi_ipv6_addresses(current_report, wifi.if_index)
-                if not has_confirmed_internet_failure(second) or not _check_safe_remote(self, wifi.source_ip, wifi_ipv6):
-                    self.log.info("[无线会话恢复] 失败证据不足或远控敏感，保留原会话")
+                if not has_confirmed_internet_failure(second):
+                    self.log.info("[无线会话恢复] 第二轮绑定验证失败证据不足，保留原会话")
                     return False
+                if not _check_safe_remote(self, wifi.source_ip, wifi_ipv6):
+                    if disconnect:
+                        self.log.info("[无线会话恢复] 远控敏感，第二档断开保留原会话")
+                        return False
+                    # No-logout renewal does not kick the session, so a
+                    # sensitive remote channel is a soft condition for
+                    # tier one (2026-12-27 20:50:52 block).
+                    self.log.info("[无线会话恢复] 远控敏感，第一档无注销重认证放行")
                 return True
 
             def portal_post_guard(_request=None):
@@ -4610,7 +4642,7 @@ class TrayApp:
                 try:
                     fresh = self.snapshot_source().observe(time.monotonic())
                     current_report = netdiag.collect_health(runner)
-                    if current_wifi(fresh, wifi, current_report) is None:
+                    if current_wifi(fresh, wifi, current_report, tier1=not disconnect) is None:
                         return False
                     if engine._wifi_source_ip(current_report, wifi.if_index) != wifi.source_ip:
                         return False
@@ -4625,6 +4657,8 @@ class TrayApp:
                         return False
                 except Exception:
                     return False
+                if not disconnect:
+                    return True
                 from campus_hot_standby import _check_safe_remote, _wifi_ipv6_addresses
                 wifi_ipv6 = _wifi_ipv6_addresses(current_report, wifi.if_index)
                 return bool(_check_safe_remote(self, wifi.source_ip, wifi_ipv6))
@@ -4728,7 +4762,18 @@ class TrayApp:
                 failed = True
                 failed_paths[request.role] = request
         with direct_session() as session:
-            system_ok, _ = verify_internet(session, timeout=(2, 2), stop_on_failed_gate=True)
+            system_ok, system_detail = verify_internet(
+                session, timeout=(2, 2), stop_on_failed_gate=True)
+            if not system_ok and verified_paths:
+                # A single gate site failing through TUN must not pin the
+                # state at "collection failed" forever while an
+                # interface-bound path is verified (laptop chronic
+                # None, 2026-12-27).  Re-probe the unbound system route
+                # with cross targets: only unbound evidence counts.
+                system_ok, system_detail = verify_internet(
+                    session, timeout=(2, 3), stop_on_failed_gate=False)
+                self.log.info("[三层恢复] 系统出口复核（已验证接口 %s）：%s"
+                              % (",".join(sorted(verified_paths)), system_detail))
         self._uu_verified_path = verified_paths.get(primary.role) if system_ok and primary else None
         if system_ok and primary is None and set(verified_paths) == {"wifi"}:
             # A missing Ethernet request can be a stale UI hint. Revalidate

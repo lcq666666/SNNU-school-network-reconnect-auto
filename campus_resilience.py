@@ -219,6 +219,8 @@ class RecoveryController:
         self._degraded_escalated = False
         self._degraded_post_rounds = 0
         self._disconnect_done = False
+        self._degraded_blocked = 0
+        self._degraded_parked = False
         self.lock = threading.RLock()
 
     def save(self):
@@ -303,7 +305,7 @@ class RecoveryController:
                 self.state.update(stage="healthy", outage_at=None, next_action=0)
                 self._clear_outage_timer()
                 self.save()
-            self.detail = "网络状态采集失败，等待复核"
+            self.detail = "网络状态未确认（采集失败或系统出口未确认），等待复核"
             self._try_wifi_only_repair(now)
             return
         uu_omitted = (network is True and self.ops.uu_required is not None
@@ -509,6 +511,8 @@ class RecoveryController:
         self._degraded_escalated = False
         self._degraded_post_rounds = 0
         self._disconnect_done = False
+        self._degraded_blocked = 0
+        self._degraded_parked = False
 
     def _disconnect_pending(self):
         return (self.policy.degraded_disconnect_enabled
@@ -552,12 +556,26 @@ class RecoveryController:
         if renewed is None and not ok:
             # First tier never actually ran (safety checks / cooldown /
             # missing binding): it must not count as a failed renewal
-            # that unlocks the disconnect tier.  Back off and retry the
-            # first tier later instead.
+            # that unlocks the disconnect tier (2026-12-27 ruling: a
+            # gate-blocked low-risk tier must not escalate to the
+            # destructive disconnect).  Retry once soon; a second
+            # consecutive block parks the incident with an explicit
+            # alarm instead of an infinite 300 s backoff loop
+            # (2026-12-27 20:50 deadlock).
             self._degraded_escalated = False
             self._degraded_post_rounds = 0
-            delay = max(delay, float(self.policy.degraded_escalation_backoff))
-            self.log("Portal 假在线第一档未执行，不升级第二档，退避 %g 秒后重试第一档" % delay)
+            self._degraded_blocked += 1
+            if self._degraded_blocked >= 2:
+                self._degraded_parked = True
+                delay = max(delay, float(self.policy.degraded_disconnect_backoff))
+                self.log("Portal 假在线第一档连续 %d 次被门控挡回，报警并停放观察："
+                         "不升级第二档断开，%g 秒后只读复核，需人工处理或等待"
+                         "网络拓扑变化" % (self._degraded_blocked, delay))
+            else:
+                delay = 60.0
+                self.log("Portal 假在线第一档未执行（第 %d 次被门控挡回），"
+                         "不升级第二档，%g 秒后重试第一档"
+                         % (self._degraded_blocked, delay))
             return outcome, ok, outcome.detail, delay
         if not ok:
             if self._disconnect_pending():
@@ -676,7 +694,13 @@ class RecoveryController:
                           and outcome.auth_ok is True
                           and outcome.network_ok is False
                           and not outcome.needs_user)):
-                    if not self._degraded_escalated:
+                    if self._degraded_parked:
+                        delay = max(
+                            delay,
+                            float(self.policy.degraded_disconnect_backoff))
+                        self.log("Portal 假在线停放观察中（第一档门控受阻已报警），"
+                                 "%g 秒后只读复核，不自动断开" % delay)
+                    elif not self._degraded_escalated:
                         self._degraded_rounds += 1
                         needed = max(1, int(self.policy.degraded_escalation_rounds))
                         self.log("Portal 假在线连续第 %d/%d 轮"
