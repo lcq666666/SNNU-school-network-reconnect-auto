@@ -101,7 +101,6 @@ def test_background_setup_defers_persistent_writes_without_stopping_gui(tmp_path
     from tests.unit.test_v070_auto_setup import setup
     guard, lifecycle, root, registry = setup(tmp_path)
     guard.allow_client_restart = False
-    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
     result = guard.run()
     # 2026-12-27 ruling: persistent source is written (backup + atomic)
     # while the GUI keeps running; runtime config is never touched and
@@ -122,7 +121,7 @@ def test_auth_failure_tells_user_to_finish_portal_login(monkeypatch, error_code)
                                     needs_user=True,
                                     detail="认证失败")
     note = app._edge_note(app.get_config())
-    assert "校园网认证失败" in note
+    assert "校园网认证失�? in note
     assert "202.117.144.205" in note
 
 
