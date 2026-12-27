@@ -402,7 +402,9 @@ def _interface_dns(report: Any, if_index: Optional[int]) -> List[str]:
     for row in getattr(report, "dns_servers", []):
         if row.get("if_index") == if_index:
             servers.extend(row.get("server_addresses") or [])
-    return servers
+    # TUN fake-ip DNS（198.18.0.0/15）只回黑洞地址，不作为接口 DNS。
+    return [s for s in servers
+            if not str(s).startswith(("198.18.", "198.19."))]
 
 
 def is_snnu_login_url(url: str) -> bool:

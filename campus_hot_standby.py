@@ -9,7 +9,7 @@ import time
 from urllib.parse import parse_qsl
 
 import campus_reconnect as engine
-from campus_core import PortalStatus, format_login_account, normalize_account
+from campus_core import KNOWN_PORTS, PortalStatus, format_login_account, normalize_account
 from campus_install import atomic_json, data_directory
 from campus_network import WindowsProbeEngine
 from campus_resilience import StandbyWifiGuard, read_device_limit
@@ -227,7 +227,7 @@ class HotStandby:
             return self.clear("无线未就绪 · 出口或 SSID 未确认")
         with scoped(self.wifi) as session:
             port, _ = engine.resolve_port(session, cfg.get("port"))
-            if port not in (8601, 8602):
+            if port not in KNOWN_PORTS:
                 return self.note("无线未就绪 · Portal 不可达")
             info = status(session, port)
             if not info or info.status not in (PortalStatus.ONLINE, PortalStatus.AUTH_REQUIRED):
@@ -261,7 +261,7 @@ class HotStandby:
             return self.note("无线账号未确认 · 保留会话")
         with scoped(self.wired) as wire:
             wire_port, _ = engine.resolve_port(wire, cfg.get("port"))
-            eth = status(wire, wire_port) if wire_port in (8601, 8602) else None
+            eth = status(wire, wire_port) if wire_port in KNOWN_PORTS else None
             if (not eth or eth.status != PortalStatus.ONLINE or not normalize_account(eth.account)
                     or account == normalize_account(eth.account)):
                 return self.note("有线账号未区分 · 保留会话")

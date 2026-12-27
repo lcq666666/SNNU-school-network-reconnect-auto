@@ -332,18 +332,55 @@ class Compatibility:
         verge["system_proxy_bypass"] = merge_bypass(existing)
         verge["use_default_bypass"] = False
         script = patch_script(script_before.decode("utf-8-sig"))
-        return ([(verge_path, yaml.safe_dump(verge, allow_unicode=True, sort_keys=False).encode("utf-8")),
-                 (script_path, script.encode("utf-8"))], originals)
+        plans = [(verge_path, yaml.safe_dump(verge, allow_unicode=True, sort_keys=False).encode("utf-8")),
+                 (script_path, script.encode("utf-8"))]
+        # dns_config.yaml 是 enable_dns_settings 打开时 Verge 生成 dns 段的
+        # 模板：补 fake-ip-filter 防翻转后 Portal 落入 fake-ip（2026-12-27
+        # 裁决采纳）。文件不存在时不新建（最小模板可能覆盖客户端默认
+        # DNS），Script 注入已覆盖运行时生成配置。
+        dns_path = root / "dns_config.yaml"
+        if dns_path.is_file():
+            dns_cfg = read_yaml(dns_path, raw=snapshot(dns_path))
+            dns_section = dns_cfg.get("dns")
+            if dns_section is None:
+                dns_section = dns_cfg["dns"] = {}
+            if not isinstance(dns_section, dict):
+                raise ValueError("dns_config.yaml dns 段类型无效，未修改")
+            mode = dns_section.get("fake-ip-filter-mode", "blacklist")
+            if mode not in ("blacklist", "rule"):
+                raise ValueError("dns_config.yaml fake-ip 模式需要手动确认，未自动修改")
+            entry = ("DOMAIN,net.snnu.edu.cn,real-ip" if mode == "rule"
+                     else "net.snnu.edu.cn")
+            dns_section["fake-ip-filter"] = _prepend(
+                _strings(dns_section.get("fake-ip-filter"), "DNS 过滤"), [entry])
+            plans.append((dns_path, yaml.safe_dump(
+                dns_cfg, allow_unicode=True, sort_keys=False).encode("utf-8")))
+        return (plans, originals)
 
     def persistent_ready(self, root):
         plans, originals = self._file_plan(root, require_stopped=False)
         return all(content == originals[path] for path, content in plans)
 
-    def apply(self, root=None):
+    def runtime_ready(self, root):
+        """运行时生成配置（clash-verge.yaml）是否已含全部校园绕行。
+
+        已齐全时零写入（2026-12-27 裁决）：不强写运行实例、不重启
+        客户端。只读判定，解析失败按未就绪处理。
+        """
+        try:
+            effective = read_yaml(Path(root) / "clash-verge.yaml")
+            enhanced = enhance_config(effective)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return False
+        return all(effective.get(k) == enhanced[k]
+                   for k in ("rules", "tun", "dns"))
+
+    def apply(self, root=None, *, allow_running=False):
         with self._lock():
             if self.pending_backup() is not None:
                 raise ValueError("上次代理修改未完成，请先恢复最近备份")
-            plans, originals = self._file_plan(root) if root is not None else ([], {})
+            plans, originals = (self._file_plan(root, require_stopped=not allow_running)
+                                if root is not None else ([], {}))
             values = self.read_registry()
             before = values.get("ProxyOverride")
             if before is not None and before.get("type") not in (1, 2):
@@ -357,14 +394,15 @@ class Compatibility:
                        "registry_before": before, "registry_after": after, "files": files}
             atomic_json(backup, journal)
             try:
-                if root is not None and self.client_running():
+                if root is not None and not allow_running and self.client_running():
                     raise ValueError("Clash Verge 已重新启动，请先退出客户端")
                 if any(path.read_bytes() != raw for path, raw in originals.items()):
                     raise ValueError("代理配置发生并发变更，未覆盖")
                 for (path, content), item in zip(plans, files):
                     if path.read_bytes() != base64.b64decode(item["before"]):
                         raise ValueError("代理文件发生并发变更，未覆盖")
-                    _atomic_bytes(path, content)
+                    if content != originals[path]:
+                        _atomic_bytes(path, content)
                 if self.read_registry().get("ProxyOverride") != before:
                     raise ValueError("系统绕过发生并发变更，未覆盖")
                 self.write_override(after)

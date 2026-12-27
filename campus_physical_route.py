@@ -54,3 +54,28 @@ class PhysicalObserver:
             return info
         self.tunneled = True
         return SimpleNamespace(if_index=winner, source_ip=None, error=None)
+
+
+def portal_route_kind(route_if_index, wifi_if_index, adapters):
+    """Classify the OS route to the Portal for gate 1 (2026-12-27 ruling).
+
+    "wifi"   route already leaves via the Wi-Fi interface (bypass works);
+    "tunnel" route leaves via a virtual/TUN adapter: not a deadlock any
+             more, because every Portal request below is interface-bound
+             to Wi-Fi (IP_UNICAST_IF + source IP) and identity-checked;
+    "other"  route leaves via another physical interface (e.g. healthy
+             Ethernet): automatic Wi-Fi re-login stays forbidden;
+    "unknown" route or adapter cannot be classified: fail closed.
+    """
+    if route_if_index is None or wifi_if_index is None:
+        return "unknown"
+    if route_if_index == wifi_if_index:
+        return "wifi"
+    for adapter in adapters or ():
+        if getattr(adapter, "if_index", None) == route_if_index:
+            if getattr(adapter, "virtual", None) is True:
+                return "tunnel"
+            if getattr(adapter, "virtual", None) is False:
+                return "other"
+            return "unknown"
+    return "unknown"

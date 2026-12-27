@@ -218,8 +218,11 @@ def test_auto_setup_never_calls_pause_when_restart_disallowed(tmp_path):
 
     compat.client_running = racing_client_running
     setup = AutomaticSetup(compat, lambda: [root], lifecycle, allow_client_restart=False)
-    with pytest.raises(ValueError, match="退出"):
-        setup.run()
+    # 2026-12-27 ruling: persistent-only write while running is allowed
+    # (backup + atomic); the client is still never paused/stopped.
+    result = setup.run()
+    assert result.ready
+    assert compat.persistent_ready(root)
     assert "pause" not in calls
 
 

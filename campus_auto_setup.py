@@ -56,12 +56,19 @@ class AutomaticSetup:
                 self.compat.restore(pending)
             finally:
                 self.lifecycle.resume(token)
+        roots = self.roots()
+        # 2026-12-27 裁决：运行时生成配置已含全部绕行且客户端运行中
+        # 时零写入（不改持久源、不写注册表、不刷新系统代理）；持久源
+        # 缺项等客户端退出后由下方路径补齐，避免与运行实例 ABA 覆盖。
+        if (len(roots) == 1 and not restart_client
+                and self.compat.client_running()
+                and self.compat.runtime_ready(roots[0])):
+            return SetupResult(True, "联网保护已就绪", False)
         values = self.compat.read_registry()
         override = values.get("ProxyOverride", {}).get("value", "")
         if merge_bypass(override) != override:
             self.compat.apply()
             changed = True
-        roots = self.roots()
         if len(roots) > 1:
             return SetupResult(False, "基础联网保护已就绪；检测到多份网络配置，已保留现有选择", changed)
         if not roots:
@@ -72,10 +79,17 @@ class AutomaticSetup:
         root = roots[0]
         ready = self.compat.persistent_ready(root)
         if ready and not restart_client:
+            # 持久源已齐（含运行时已齐的常见情形）：零写入。
             return SetupResult(True, "联网保护已就绪", changed)
         if self.compat.client_running() and not self.allow_client_restart:
+            if restart_client:
+                return SetupResult(
+                    False, "基础联网保护已就绪；完整兼容规则将在联网软件退出后自动保存", changed)
+            # 2026-12-27 裁决：缺失只写持久源（备份+原子替换），不强写
+            # 运行实例、不杀客户端；非阻塞提示用户重载/重启客户端生效。
+            self.compat.apply(root, allow_running=True)
             return SetupResult(
-                False, "基础联网保护已就绪；完整兼容规则将在联网软件退出后自动保存", changed)
+                True, "联网保护规则已写入持久配置，重载或重启联网软件后生效", True)
         if self.cancelled():
             return SetupResult(False, "在线守护已暂停", changed)
         token = self.lifecycle.pause() if self.allow_client_restart else []
