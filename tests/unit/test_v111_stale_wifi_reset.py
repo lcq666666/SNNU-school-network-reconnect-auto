@@ -201,11 +201,16 @@ def test_v11_lifeline_auth_pipeline_also_uses_session_recovery(monkeypatch):
     assert not app._repair_busy.is_set()
 
 
-@pytest.mark.parametrize("route_kind,expected", [
-    ("wifi", True), ("tun", True), ("wrong_portal", False), ("other_physical", False),
+@pytest.mark.parametrize("route_kind,disconnect,expected", [
+    ("wifi", False, True), ("tun", False, True),
+    # v0.13.23 gate grading: unconfirmed physical egress / egress
+    # mismatch (Ethernet not healthy) are soft for no-logout tier one,
+    # still hard for the disconnect tier.
+    ("wrong_portal", False, True), ("other_physical", False, True),
+    ("wrong_portal", True, False), ("other_physical", True, False),
 ])
 def test_active_wifi_reset_requires_two_bound_failure_rounds_and_exact_identity(
-        monkeypatch, tmp_path, route_kind, expected):
+        monkeypatch, tmp_path, route_kind, disconnect, expected):
     monkeypatch.setattr("campus_hot_standby.safe_remote", lambda *a: True)
     from contextlib import contextmanager
 
@@ -303,7 +308,8 @@ def test_active_wifi_reset_requires_two_bound_failure_rounds_and_exact_identity(
 
     result = tray.TrayApp._reset_degraded_wifi_session(
         app, RepairResult(auth_ok=True, network_ok=False,
-                          status=PortalStatus.AUTHENTICATED_DEGRADED))
+                          status=PortalStatus.AUTHENTICATED_DEGRADED),
+        disconnect=disconnect)
 
     if not expected:
         assert result is None
