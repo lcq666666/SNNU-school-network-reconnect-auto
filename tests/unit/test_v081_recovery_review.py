@@ -121,7 +121,7 @@ def test_auth_failure_tells_user_to_finish_portal_login(monkeypatch, error_code)
                                     needs_user=True,
                                     detail="认证失败")
     note = app._edge_note(app.get_config())
-    assert "校园网认证失�? in note
+    assert "校园网认证失败" in note
     assert "202.117.144.205" in note
 
 
