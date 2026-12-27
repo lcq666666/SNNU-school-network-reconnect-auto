@@ -223,12 +223,17 @@ def test_reset_degraded_wifi_passes_operator_and_clamped_cooldown(monkeypatch, t
 
 # ---------- 3. [H3] tunnel_egress + PhysicalObserver + portal_post_guard ----------
 
-@pytest.mark.parametrize("eth_state,phys_role,allow", [
-    (HealthState.HEALTHY, "wifi", False),
-    (HealthState.INTERNET_UNREACHABLE, "eth", False),
-    (HealthState.INTERNET_UNREACHABLE, "wifi", True),
+@pytest.mark.parametrize("eth_state,phys_role,disconnect,allow", [
+    (HealthState.HEALTHY, "wifi", False, False),
+    # v0.13.23 gate grading: unconfirmed physical egress is soft for the
+    # no-logout first tier (bound + L1 identity checked), hard for the
+    # disconnect tier.
+    (HealthState.INTERNET_UNREACHABLE, "eth", False, True),
+    (HealthState.INTERNET_UNREACHABLE, "eth", True, False),
+    (HealthState.INTERNET_UNREACHABLE, "wifi", False, True),
 ])
-def test_reset_degraded_wifi_tunnel_checks_physical_route(monkeypatch, tmp_path, eth_state, phys_role, allow):
+def test_reset_degraded_wifi_tunnel_checks_physical_route(
+        monkeypatch, tmp_path, eth_state, phys_role, disconnect, allow):
     import campus_network as network
     import campus_physical_route as phys
     import campus_reconnect as engine
@@ -302,12 +307,17 @@ def test_reset_degraded_wifi_tunnel_checks_physical_route(monkeypatch, tmp_path,
 
     res = tray.TrayApp._reset_degraded_wifi_session(
         app, RepairResult(auth_ok=True, network_ok=False,
-                          status=PortalStatus.AUTHENTICATED_DEGRADED))
+                          status=PortalStatus.AUTHENTICATED_DEGRADED),
+        disconnect=disconnect)
     assert (res == "ok") is allow
     assert bool(called) is allow
 
 
-def test_reset_degraded_wifi_relogin_blocks_when_post_guard_fails(monkeypatch, tmp_path):
+@pytest.mark.parametrize("disconnect,blocked", [(False, False), (True, True)])
+def test_reset_degraded_wifi_relogin_blocks_when_post_guard_fails(
+        monkeypatch, tmp_path, disconnect, blocked):
+    # v0.13.23: remote-sensitivity is soft for no-logout tier one, still
+    # hard in the disconnect tier post-guard.
     import campus_network as network
     import campus_reconnect as engine
     import campus_session_reset as sreset
@@ -364,10 +374,15 @@ def test_reset_degraded_wifi_relogin_blocks_when_post_guard_fails(monkeypatch, t
 
     outcome = tray.TrayApp._reset_degraded_wifi_session(
         app, RepairResult(auth_ok=True, network_ok=False,
-                          status=PortalStatus.AUTHENTICATED_DEGRADED))
-    assert outcome.ok is False
-    assert outcome.error == "E_POST_GUARD_BLOCKED"
-    assert repairs == []
+                          status=PortalStatus.AUTHENTICATED_DEGRADED),
+        disconnect=disconnect)
+    if blocked:
+        assert outcome.ok is False
+        assert outcome.error == "E_POST_GUARD_BLOCKED"
+        assert repairs == []
+    else:
+        assert outcome.ok is True
+        assert len(repairs) == 1
 
 
 # ---------- 4. [H5] failover sync & executor invalidation ----------
