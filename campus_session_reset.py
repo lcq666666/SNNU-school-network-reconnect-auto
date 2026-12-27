@@ -97,7 +97,7 @@ _DISCONNECT_HINTS = ("logout", "offline", "disconnect", "logoff",
                      "断开", "注销", "下线", "退出登录")
 
 
-def find_disconnect_target(body, base):
+def find_disconnect_target(body, base, identity_hints=()):
     """Locate the Portal disconnect form/link on the status page.
 
     The endpoint is discovered from the page the user would click, never
@@ -115,6 +115,7 @@ def find_disconnect_target(body, base):
                            " ".join(form["text"]), form["inputs"]))
     for link in page.links:
         candidates.append(("get", link["href"], " ".join(link["text"]), {}))
+    valid = []
     for method, target, text, data in candidates:
         haystack = (target + " " + text).casefold()
         if not any(hint in haystack for hint in _DISCONNECT_HINTS):
@@ -126,7 +127,22 @@ def find_disconnect_target(body, base):
                 or not parsed.path.startswith("/snnuportal/")
                 or parsed.username is not None or parsed.password is not None):
             continue
-        return (method if method in ("get", "post") else "get"), url, dict(data)
+        entry = ((method if method in ("get", "post") else "get"),
+                 url, dict(data),
+                 (target + " " + text + " " +
+                  " ".join(str(v) for v in data.values())).casefold())
+        if entry[:3] not in [item[:3] for item in valid]:
+            valid.append(entry)
+    if len(valid) == 1:
+        return valid[0][:3]
+    if len(valid) > 1:
+        # 多个断开入口（可能逐设备）：只选唯一带本机 IP/MAC 标识的，
+        # 无法唯一绑定已核验的本机会话时拒绝，绝不猜第一个误踢他人。
+        hints = [str(h).casefold() for h in identity_hints if h]
+        matched = [item for item in valid
+                   if hints and any(h in item[3] for h in hints)]
+        if len(matched) == 1:
+            return matched[0][:3]
     return None
 
 
@@ -301,7 +317,12 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
             if cancelled():
                 return None
             body = _read(session, base + "/snnuportal/userstatus.jsp")
-            target = find_disconnect_target(body, base)
+            mac_plain = re.sub(r"[^0-9a-f]", "", str(mac).lower())
+            mac_colon = ":".join(mac_plain[i:i + 2]
+                                 for i in range(0, len(mac_plain), 2))
+            target = find_disconnect_target(
+                body, base,
+                identity_hints=(wifi.source_ip, mac_plain, mac_colon))
             if target is None:
                 log("无线会话第二档：状态页未找到可信的断开入口，"
                     "不猜测端点，保留现有会话并需人工处理")

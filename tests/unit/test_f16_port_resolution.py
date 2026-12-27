@@ -32,12 +32,13 @@ def test_t28_js_jump_resolves_known_port():
 
 
 def test_t28_dynamic_new_port_is_supported():
-    """新端口（不在历史列表内）也应被接受。"""
+    """2026-12-27 门控③裁决：动态端口限 KNOWN_PORTS 白名单，
+    白名单外端口不接受（凭据不提交），回退已知端口试探。"""
     session = FakeSession()
     session.route(ROOT, FakeResponse(
         200, "<script>location=':8612/snnuportal/login.jsp';</script>"))
     resolution = engine.resolve_portal(session)
-    assert resolution.port == 8612
+    assert resolution.port != 8612
 
 
 def test_t28_all_fail_returns_failure_without_fake_port():

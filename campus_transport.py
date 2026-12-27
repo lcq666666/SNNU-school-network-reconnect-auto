@@ -254,8 +254,10 @@ class InterfaceTransport:
         # fake-ip 段的“DNS 服务器”（如 Meta 198.18.0.2）只会回 fake-ip，
         # 剔除；剔除后无真实 DNS 则失败关闭，Portal 字面 IP 不受影响。
         servers = [v for v in dns_servers if not is_fake_ip(v)]
-        if not servers or any(not self._is_ipv4(value) for value in servers):
+        if any(not self._is_ipv4(value) for value in servers):
             raise ValueError("explicit IPv4 DNS servers required")
+        # 无真实 DNS 时仍可建绑卡会话：Portal 走字面 IP 不需要解析，
+        # 域名解析返回 [] 失败关闭，绝不因 DNS 缺失死锁恢复。
         if timeout <= 0:
             raise ValueError("timeout must be positive")
         self.if_index = if_index

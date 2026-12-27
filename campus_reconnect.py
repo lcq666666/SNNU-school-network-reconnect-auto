@@ -1208,7 +1208,8 @@ def _port_from_text(text: str) -> Optional[int]:
     if not m:
         return None
     port = int(m.group(1))
-    return port if 1 <= port <= 65535 else None
+    # 门控③：根页面动态端口也限白名单，凭据不提交到白名单外端口。
+    return port if port in KNOWN_PORTS else None
 
 
 def _is_portal_url(url: str) -> bool:

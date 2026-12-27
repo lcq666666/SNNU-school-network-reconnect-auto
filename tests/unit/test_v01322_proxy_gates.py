@@ -181,3 +181,48 @@ def test_injector_dns_config_fake_ip_filter(tmp_path):
     text = (root / "dns_config.yaml").read_text(encoding="utf-8")
     assert "net.snnu.edu.cn" in text and "*.lan" in text
     assert compat.persistent_ready(root) is True
+
+
+def test_disconnect_target_bound_to_local_identity():
+    body = ('<form method="post" action="/snnuportal/logout">'
+            '<input type="hidden" name="ip" value="10.0.0.9">'
+            '<input type="submit" value="断开"></form>'
+            '<form method="post" action="/snnuportal/offline">'
+            '<input type="hidden" name="ip" value="10.0.0.2">'
+            '<input type="submit" value="断开"></form>')
+    base = "http://202.117.144.205:8601"
+    # ambiguous without identity hints: refuse rather than kick first
+    assert find_disconnect_target(body, base) is None
+    found = find_disconnect_target(body, base, identity_hints=("10.0.0.2",))
+    assert found is not None and found[1].endswith("/snnuportal/offline")
+    assert found[2].get("ip") == "10.0.0.2"
+
+
+def test_transport_without_dns_still_binds_literal_portal():
+    from campus_transport import InterfaceTransport
+    transport = InterfaceTransport(11, "10.138.106.199", ["198.18.0.2"])
+    assert transport.dns_servers == []
+    assert transport.resolve("net.snnu.edu.cn") == []
+
+
+def test_dynamic_portal_port_limited_to_whitelist():
+    from campus_reconnect import _port_from_text
+    assert _port_from_text(":8605/snnuportal/login.jsp") == 8605
+    assert _port_from_text(":9999/snnuportal/login.jsp") is None
+
+
+def test_auto_setup_runtime_ready_zero_write(tmp_path):
+    from campus_auto_setup import AutomaticSetup
+    compat, root, reg = _compat_fixture(tmp_path)
+    (root / "clash-verge.yaml").write_text(
+        "rules: ['IP-CIDR,202.117.144.205/32,DIRECT,no-resolve', "
+        "'DOMAIN,net.snnu.edu.cn,DIRECT', 'MATCH,Proxy']\n"
+        "tun: {enable: true, route-exclude-address: [202.117.144.205/32]}\n"
+        "dns: {fake-ip-filter: [net.snnu.edu.cn]}\n", encoding="utf-8")
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    lifecycle = SimpleNamespace(pause=lambda: [], resume=lambda t: None)
+    setup = AutomaticSetup(compat, lambda: [root], lifecycle)
+    result = setup.run()
+    assert result.ready and not result.changed
+    assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
+    assert reg["ProxyOverride"]["value"] == "<local>"

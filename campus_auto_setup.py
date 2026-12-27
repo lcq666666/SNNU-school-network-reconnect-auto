@@ -56,12 +56,19 @@ class AutomaticSetup:
                 self.compat.restore(pending)
             finally:
                 self.lifecycle.resume(token)
+        roots = self.roots()
+        # 2026-12-27 裁决：运行时生成配置已含全部绕行且客户端运行中
+        # 时零写入（不改持久源、不写注册表、不刷新系统代理）；持久源
+        # 缺项等客户端退出后由下方路径补齐，避免与运行实例 ABA 覆盖。
+        if (len(roots) == 1 and not restart_client
+                and self.compat.client_running()
+                and self.compat.runtime_ready(roots[0])):
+            return SetupResult(True, "联网保护已就绪", False)
         values = self.compat.read_registry()
         override = values.get("ProxyOverride", {}).get("value", "")
         if merge_bypass(override) != override:
             self.compat.apply()
             changed = True
-        roots = self.roots()
         if len(roots) > 1:
             return SetupResult(False, "基础联网保护已就绪；检测到多份网络配置，已保留现有选择", changed)
         if not roots:
