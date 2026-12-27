@@ -97,7 +97,11 @@ def test_without_restart_permission_never_recovers_or_stops_client(tmp_path):
 
     result = setup.run()
 
-    assert not result.ready
+    # 2026-12-27 ruling: missing rules are written to the persistent
+    # source only (backup + atomic replace); the running client is
+    # never stopped or recovered, reload is left to the user.
+    assert result.ready and result.changed
+    assert compat.persistent_ready(root)
     assert recovered == []
     assert lifecycle.calls == []
     assert lifecycle.running

@@ -450,7 +450,7 @@ class GuardPage(QWidget):
         self.session_row = SwitchRow(
             "允许核验异常旧会话后无注销重认证",
             "仅当本账号已认证但公网仍异常，且两轮 Wi-Fi 绑定多目标探测"
-            "都失败时，核对账号、IP 和 MAC。多设备时跳过，每 6 小时最多一次。",
+            "都失败时，核对账号、IP 和 MAC。多设备时仅唯一匹配本机才处理，每 6 小时最多一次。",
             bool(config_value(
                 self._config, "standby_session_reset_enabled")))
         self.session_row.toggled.connect(

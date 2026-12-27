@@ -20,6 +20,17 @@ from urllib3.poolmanager import PoolManager
 
 IP_UNICAST_IF = 31
 
+#: Clash/Mihomo TUN fake-ip 段：解析结果落入此段说明 DNS 被 hijack，
+#: 该地址是代理黑洞，绝不能当真实目标连接（失败关闭）。
+FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+
+
+def is_fake_ip(value) -> bool:
+    try:
+        return ipaddress.IPv4Address(str(value)) in FAKE_IP_NETWORK
+    except (ValueError, TypeError):
+        return False
+
 _shared_ssl_context = None
 _shared_ssl_lock = threading.Lock()
 
@@ -240,7 +251,9 @@ class InterfaceTransport:
             raise ValueError("invalid source address")
         if ip.is_unspecified or ip.is_loopback or ip.is_link_local or ip.is_multicast:
             raise ValueError("invalid source address")
-        servers = list(dns_servers)
+        # fake-ip 段的“DNS 服务器”（如 Meta 198.18.0.2）只会回 fake-ip，
+        # 剔除；剔除后无真实 DNS 则失败关闭，Portal 字面 IP 不受影响。
+        servers = [v for v in dns_servers if not is_fake_ip(v)]
         if not servers or any(not self._is_ipv4(value) for value in servers):
             raise ValueError("explicit IPv4 DNS servers required")
         if timeout <= 0:
@@ -385,8 +398,10 @@ class InterfaceTransport:
                     result = self._dns_query(name, server)
                 else:
                     result = self._dns_query(name, server, timeout=timeout)
-                if result:
-                    return result
+                real = [addr for addr in result if not is_fake_ip(addr)]
+                if real:
+                    return real
+                # 全 fake-ip：该 DNS 已被 hijack，换下一台；全军覆没返回 []。
             except OSError:
                 continue
         return []

@@ -94,8 +94,10 @@ def test_standby(monkeypatch, tmp_path, case):
     if case == "healthy":
         guard.tick(wired, wifi, None)
     guard.tick(wired, None, wifi)
-    assert bool(posts) == (case in ("online", "offline", "still_bad")), guard.detail
-    assert ("无线公网已通过" == guard.detail) == (case in ("online", "offline"))
+    # "multiple": unique local IP+MAC (L1) among other devices now
+    # proceeds per 2026-12-27 ruling; mismatch cases still refuse.
+    assert bool(posts) == (case in ("online", "offline", "still_bad", "multiple")), guard.detail
+    assert ("无线公网已通过" == guard.detail) == (case in ("online", "offline", "multiple"))
     if case in ("disabled", "uu"):
         assert "疑似假在线" in guard.detail
     if posts:

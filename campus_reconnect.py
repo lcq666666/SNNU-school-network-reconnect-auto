@@ -56,7 +56,7 @@ except ImportError:
     raise SystemExit(2)
 
 from campus_core import (E_AUTH_CAPTCHA, E_AUTH_DEVICE_LIMIT, E_AUTH_REJECTED, E_PORTAL_STRUCTURE_UNKNOWN,
-                         E_PORTAL_UNREACHABLE, MAX_BODY_BYTES, PROBE_EXACT,
+                         E_PORTAL_UNREACHABLE, KNOWN_PORTS, MAX_BODY_BYTES, PROBE_EXACT,
                          PROBE_HTML_TITLE, BrowserLaunchResult, PortalResolution,
                          PortalStatus, ProbeResult, ProbeSpec, RepairAdapters,
                          RepairOptions, RepairResult, LoginOutcome,
@@ -95,7 +95,6 @@ LOGIN_JSP = "/snnuportal/login.jsp"
 USERSTATUS_JSP = "/snnuportal/userstatus.jsp"
 LOGIN_ACTION = "/snnuportal/login"
 BYPASS_HOSTS = (PORTAL_IP, "net.snnu.edu.cn")
-KNOWN_PORTS = (8601, 8602, 8603, 8605, 8609)
 #: Portal 认证端口解析的总预算（秒）；各阶段检查剩余时间，超预算即失败（F16）。
 PORTAL_BUDGET = 20.0
 
@@ -146,6 +145,11 @@ def _create_ipv4_connection(address, timeout=None, source_address=None,
     err = None
     for af, socktype, proto, _canonname, sa in socket.getaddrinfo(
             host, port, socket.AF_INET, socket.SOCK_STREAM):
+        # TUN fake-ip（198.18.0.0/15）是代理黑洞地址：系统解析被 dns-hijack
+        # 时绝不能连过去冒充直连，跳过后无真实地址即失败关闭。
+        if sa and str(sa[0]).startswith(("198.18.", "198.19.")):
+            err = OSError("fake-ip address rejected: %s" % sa[0])
+            continue
         sock = None
         try:
             sock = socket.socket(af, socktype, proto)

@@ -103,13 +103,15 @@ def test_background_setup_defers_persistent_writes_without_stopping_gui(tmp_path
     guard.allow_client_restart = False
     before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
     result = guard.run()
-    assert not result.ready and result.changed
+    # 2026-12-27 ruling: persistent source is written (backup + atomic)
+    # while the GUI keeps running; runtime config is never touched and
+    # the client is not stopped. Reload is left to the user.
+    assert result.ready and result.changed
     assert "202.117.144.205" in registry["ProxyOverride"]["value"]
     assert lifecycle.calls == []
-    assert all(p.read_bytes() == raw for p, raw in before.items())
+    assert guard.compat.persistent_ready(root)
     lifecycle.running = False
     assert guard.run().ready
-    assert guard.compat.persistent_ready(root)
 
 
 @pytest.mark.parametrize("error_code", ["E_SNNU_AUTH_FAILED", "E_AUTH_REJECTED", "E_AUTH_CAPTCHA"])

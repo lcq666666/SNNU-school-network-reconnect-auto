@@ -9,6 +9,7 @@ import time
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
+from campus_core import KNOWN_PORTS
 from campus_install import atomic_json
 
 _LOCK = threading.Lock()
@@ -121,7 +122,7 @@ def find_disconnect_target(body, base):
         url = urljoin(base + "/snnuportal/userstatus.jsp", target)
         parsed = urlsplit(url)
         if (parsed.scheme != "http" or parsed.hostname != "202.117.144.205"
-                or parsed.port not in (None, 80, 8601, 8602)
+                or parsed.port not in (None, 80) + KNOWN_PORTS
                 or not parsed.path.startswith("/snnuportal/")
                 or parsed.username is not None or parsed.password is not None):
             continue
@@ -203,11 +204,22 @@ def _identity_matches(session, base, wifi, mac, account, log=lambda message: Non
                 if ips == [wifi.source_ip] and len(macs) == 1 and (
                         re.sub(r"[:.-]", "", macs[0].lower()) == expected_mac):
                     matches += 1
-    if devices > 1 or pages > 1:
-        log("无线身份复核：多条设备记录，无法确认影响范围，不提交重认证")
+    if pages > 1:
+        log("无线身份复核：多份设备详情页，无法确认影响范围，不提交重认证")
         return False
-    if matches == matching_ips == devices == pages == 1:
+    # 门控②（2026-12-27 三方裁决）：多设备本身不再放弃。L1=本机 IP 与
+    # 完整 MAC 在同一行唯一匹配时放行（只动本机会话）；L2（MAC 脱敏/
+    # 部分）/L3（仅 IP）先 dry-run 记录候选、不放行，待受控试验确认
+    # 单条注销语义后再启用。失配/重复匹配一律不踢、转人工。
+    if matches == matching_ips == pages == 1 and devices >= 1:
+        if devices > 1:
+            log("无线身份复核：多设备（%d 条）中唯一匹配本机 IP+MAC（L1），"
+                "仅处理本机会话" % devices)
         return True
+    if matching_ips == 1 and devices >= 1:
+        log("无线身份复核：本机 IP 唯一但 MAC 未完整匹配（L2/L3 dry-run "
+            "候选，设备 %d 条），不自动处理，需人工确认" % devices)
+        return False
     if not pages:
         log("无线身份复核：未取得受信任的设备详情页")
     elif not rows:
@@ -267,7 +279,7 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
             return None
         from campus_reconnect import normalize_account, resolve_port, portal_base
         port, _ = resolve_port(session, None)
-        if port not in (8601, 8602) or (expected_port is not None and port != expected_port):
+        if port not in KNOWN_PORTS or (expected_port is not None and port != expected_port):
             log("无线会话恢复：Portal 端口核对未通过，保留现有会话")
             return None
         base = portal_base(port)

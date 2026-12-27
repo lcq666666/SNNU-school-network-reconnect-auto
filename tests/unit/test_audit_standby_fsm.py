@@ -163,7 +163,9 @@ def test_h1_captcha_followup_checks_devices_when_online(monkeypatch, tmp_path):
     guard, session, link, adapter, original, _ = _standby_harness(
         monkeypatch, tmp_path / "cap_on", cfg=cfg, online=True, login_fn=login_fn)
     guard.authenticate(session, 8602, link, adapter, cfg, original)
-    assert allowed_second["ok"] is False
+    # 2026-12-27 ruling: extra device row no longer blocks when the
+    # local IP+MAC row is the unique L1 match.
+    assert allowed_second["ok"] is True
 
 
 def test_h2_owner_casefold_and_safe_remote_ipv6(monkeypatch, tmp_path):

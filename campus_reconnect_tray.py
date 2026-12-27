@@ -4480,15 +4480,23 @@ class TrayApp:
             tunnel_egress = any(item.if_index == egress_index and item.virtual is True
                                 for item in report.adapters)
             portal_route = observer.route_lookup("202.117.144.205")
+            from campus_physical_route import portal_route_kind
+            route_kind = portal_route_kind(
+                getattr(portal_route, "if_index", None),
+                getattr(wifi, "if_index", None), report.adapters)
+            # 门控①（2026-12-27 三方裁决）：Portal 全局路由走 TUN 不再
+            # 死锁——后续 Portal 交互全部绑 Wi-Fi 接口并做身份核对，
+            # 以绑卡端到端探活为准；走其他物理接口（有线健康承载）
+            # 或无法分类仍禁止自动重登。
             if (wifi is None or wifi.if_index != expected.if_index
                     or wifi.source_ip != expected.source_ip
-                    or getattr(portal_route, "if_index", None) != wifi.if_index
+                    or route_kind not in ("wifi", "tunnel")
                     or (egress_index is not None and egress_index != wifi.if_index
                         and not tunnel_egress)
                     or (egress_index is None and eth is not None
                         and eth.state is HealthState.HEALTHY)):
                 return None
-            if tunnel_egress:
+            if tunnel_egress or route_kind == "tunnel":
                 # TUN/proxy owns the system egress; Portal traffic below is
                 # interface-bound to Wi-Fi, so it bypasses the tunnel.  Log
                 # the suspicion: on 2026-12-25 the user had to close TUN
@@ -6438,7 +6446,7 @@ class TrayApp:
         ttk.Checkbutton(recover, text="允许核验异常旧会话后无注销重认证",
                         variable=v_session_reset, command=save_lifeline).grid(
                             row=12, column=0, sticky="w", pady=8)
-        ttk.Label(recover, text="仅当本账号已认证但公网仍异常，且两轮 Wi-Fi 绑定多目标探测均确认失败时，核对本机账号、IP 和 MAC。多设备时跳过，每 6 小时最多一次。",
+        ttk.Label(recover, text="仅当本账号已认证但公网仍异常，且两轮 Wi-Fi 绑定多目标探测均确认失败时，核对本机账号、IP 和 MAC。多设备时仅唯一匹配本机才处理，每 6 小时最多一次。",
                   wraplength=560).grid(row=13, column=0, sticky="w")
         ttk.Label(recover, text="远程保障与切回策略",
                   font=("Microsoft YaHei", 10, "bold")).grid(
