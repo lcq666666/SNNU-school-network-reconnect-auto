@@ -637,7 +637,7 @@ UU 重启是恢复流水线的**最后一步**，三个条件同时成立才允�
   **不动** `GameViewerService` 等服务，不重启 Windows 网络服务；
 - `UU_WAS_RUNNING = false` ⇒ **不启动**，不会替你把已关闭的 UU 拉起来；
 - 一次网络恢复事件最多一次重启，冷却 `UU_RESTART_COOLDOWN = 300s`；
-- 开关 `remote_restart_enabled` **默认关闭**，需显式开启。
+- 开关 `remote_restart_enabled` **默认开启**（v0.13.25 起），显式关闭仍被尊重。
 
 ### 12.4 UI
 
