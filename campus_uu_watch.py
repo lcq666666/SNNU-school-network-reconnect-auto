@@ -126,7 +126,7 @@ class Wake:
             guard = app._get_restart_guard()
             if not guard.allow()[0]:
                 return stop("处于冷却期")
-            if not app.get_config().get("remote_restart_enabled") or app._cancelled():
+            if not app.get_config().get("remote_restart_enabled", True) or app._cancelled():
                 return stop("未授权或守护已暂停")
             ops = app._get_remote_app_ops()
             status = discover(ops)
@@ -161,7 +161,7 @@ class Wake:
                         or not app.get_config().get("remote_guard")):
                     return stop("保护远控通道或采样不完整")
             if (client or other or background > 1 or app._cancelled()
-                    or not app.get_config().get("remote_restart_enabled")
+                    or not app.get_config().get("remote_restart_enabled", True)
                     or pids != {p.pid for p in status.user_processes}):
                 return stop("连接、进程或开关发生变化")
             if not ops.launch(command):

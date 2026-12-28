@@ -13,7 +13,7 @@ def _batch_payload():
         "default_routes": [], "egress_v4": []})
 
 
-def test_health_batch_retries_once_with_doubled_timeout(monkeypatch):
+def test_health_batch_retries_once_within_unified_budget(monkeypatch):
     runner = netdiag.PowerShellRunner(timeout=10)
     calls = []
 
@@ -28,7 +28,10 @@ def test_health_batch_retries_once_with_doubled_timeout(monkeypatch):
         ("adapters", "cim_adapters", "ip_addresses", "dns_servers",
          "default_routes", "egress_v4"),
         ("adapters", "ip_addresses", "dns_servers", "default_routes"))
-    assert calls == [10, 20]
+    # v0.13.25 预算统一：timeout=10 是总预算，首试 6.25 + 重试 3.75，
+    # 不再双倍到 10+20=30（假死采集 26.4s 主因之一）。
+    assert calls == [6.25, 3.75]
+    assert sum(calls) <= 10
     assert runner.timeout == 10  # 重试后恢复原预算
     assert replies["adapters"][0] == 0
 

@@ -94,6 +94,7 @@ __all__ = [
     "SNAPSHOT_OK", "SNAPSHOT_NO_DATA", "SNAPSHOT_COLLECTING",
     "SNAPSHOT_COLLECT_ERROR", "SNAPSHOT_COLLECT_TIMEOUT", "SNAPSHOT_STALE",
     "SNAPSHOT_GENERATION", "SNAPSHOT_INCOMPLETE", "SNAPSHOT_EXTERNAL",
+    "SNAPSHOT_PARTIAL", "GUARD_WAIT_MAX", "TIER1_DEGRADED_MAX_STALE",
     "MODE_FULL", "MODE_DEGRADED", "MODE_REFUSED", "OBSERVATION_MODES",
     "DEFAULT_DEGRADED_GRACE", "MAX_DEGRADED_GRACE", "DEGRADABLE_REASONS",
     "ObservationResult", "snapshot_signature", "is_full_snapshot",
@@ -108,18 +109,27 @@ __all__ = [
 #: 阶段 B 新增 mode / stale_for / grace_left / lkg_snapshot 字段，契约升版。
 CONTRACT_VERSION = "v03-p75-obs-2"
 
-#: 实测一次完整三轴 ``evaluate()`` 的中位耗时（秒）。
-# 证据：docs/P8真实环境验收手册_2026-10-15.md §2026-10-16 09:4x 受控实验，
-# 21.1s / 22.0s（中位 21.6s）；无线 LINK_DOWN 已在链路层短路仍需该量级。
-DEFAULT_MEASURED_COLLECT = 21.6
+#: 一次完整三轴采集的预算耗时（秒，v0.13.25 重定）。
+# 旧实测 21.6s（P8）与假死时 26.4s 的构成已被逐项封顶：health_batch
+# 总预算统一（首试+重试 ≤8s，不再 10+20）、两轴并行、探针超时封顶 2s。
+# 病态上限 ≈ 8（批量）+ max(2 探针, Portal 探针 ~4) ≈ 12s。
+DEFAULT_MEASURED_COLLECT = 12.0
 #: 单次采集的超时容忍（秒）：超时后放弃本轮并**丢弃**迟到的结果。
-# 必须覆盖一次实测采集并留出抖动余量；旧值 12.0 < 21.6 ⇒ 每轮必然超时、
-# 快照永不发布，P8 受控实验 100% 复现（timeouts=6 / collect=0）。
-DEFAULT_COLLECT_TIMEOUT = 45.0
+# v0.13.25：45→18。旧 45 > max_age(30)，一轮病态采集跑满即保证快照
+# 过期且发布周期 ~43s；18 覆盖预算耗时 12 并留抖动，且 < max_age，
+# 使「采集耗时 + 重采间隔 ≤ max_age」成为可满足的不变量。
+DEFAULT_COLLECT_TIMEOUT = 18.0
+#: guard 有界等待刷新上限（秒）：portal_post_guard 判定前最多等一轮
+#: 在途/新发起采集完成（singleflight，多等待者共享同一轮）。
+GUARD_WAIT_MAX = 8.0
+#: 第一档凭 DEGRADED LKG 放行的窗口收紧（秒）：LKG 超过 max_age 的
+#: 时长（stale_for）不得超过此值，即 LKG 年龄 ≤ max_age+30=60s，
+#: 严于通用 DEGRADED 宽限 60s（总 90s）。第二档不适用，维持 trusted 硬门。
+TIER1_DEGRADED_MAX_STALE = 30.0
 #: 两次采集之间的最小间隔（秒）：限流，避免 PowerShell 诊断进程堆积。
 DEFAULT_MIN_INTERVAL = 3.0
 #: 快照有效期（秒）：超过该年龄的快照不得用于 AUTO 决策。
-# 必须覆盖「一次实测采集 + 一次重采间隔」：21.6 + 3 = 24.6 < 30 ⇒ 正常节拍下
+# 必须覆盖「一次预算采集 + 一次重采间隔」：12 + 3 = 15 < 30 ⇒ 正常节拍下
 # 无 STALE 空窗。受配置规格 [1, 30] 约束，取上限 30。旧值 8.0 < 24.6 ⇒
 # 任何慢采集都产生周期性不可信，叠加采集失败即长期 fail-closed 自锁。
 DEFAULT_MAX_AGE = 30.0
@@ -155,11 +165,13 @@ SNAPSHOT_STALE = "STALE"                        # 已过期
 SNAPSHOT_GENERATION = "GENERATION_MISMATCH"     # 代次失效（配置/SSID/DHCP 变化）
 SNAPSHOT_INCOMPLETE = "INCOMPLETE"              # 结构不完整（轻量快照等）
 SNAPSHOT_EXTERNAL = "EXTERNAL_PROVIDER"         # 外部注入提供者（仅结构判定）
+SNAPSHOT_PARTIAL = "PARTIAL"                    # 必填采集失败降级的部分快照
 
 SNAPSHOT_STATES: Tuple[str, ...] = (
     SNAPSHOT_OK, SNAPSHOT_NO_DATA, SNAPSHOT_COLLECTING,
     SNAPSHOT_COLLECT_ERROR, SNAPSHOT_COLLECT_TIMEOUT, SNAPSHOT_STALE,
     SNAPSHOT_GENERATION, SNAPSHOT_INCOMPLETE, SNAPSHOT_EXTERNAL,
+    SNAPSHOT_PARTIAL,
 )
 
 #: 允许进入 ``DEGRADED`` 的**软失败**结论（采集链路抖动，网络身份未变）。
@@ -168,7 +180,7 @@ SNAPSHOT_STATES: Tuple[str, ...] = (
 # ``NO_DATA`` / ``INCOMPLETE`` / ``EXTERNAL`` 一律硬拒绝。
 DEGRADABLE_REASONS: frozenset = frozenset({
     SNAPSHOT_STALE, SNAPSHOT_COLLECT_ERROR, SNAPSHOT_COLLECT_TIMEOUT,
-    SNAPSHOT_COLLECTING,
+    SNAPSHOT_COLLECTING, SNAPSHOT_PARTIAL,
 })
 
 # --------------------------------------------------------------------------- #
@@ -206,6 +218,7 @@ STATE_TEXT: Dict[str, str] = {
     SNAPSHOT_GENERATION: "快照代次已失效（配置/网络已变化）",
     SNAPSHOT_INCOMPLETE: "快照结构不完整（轻量占位快照）",
     SNAPSHOT_EXTERNAL: "外部注入快照（未经新鲜度校验）",
+    SNAPSHOT_PARTIAL: "部分快照（必填采集失败降级，不可信）",
 }
 
 
@@ -224,11 +237,12 @@ def check_snapshot_budget(max_age: float, collect_timeout: float,
        否则**每轮必然超时**、快照永不发布（旧 12s 缺陷，P8 已量化）；
     2. ``max_age >= measured_collect + min_interval`` —— 新鲜度窗口必须覆盖
        「一次实测采集 + 一次重采间隔」，否则每次慢采集都产生 STALE 空窗；
-    3. ``max_age >= min_interval`` —— 窗口不得短于重采节流，否则每轮必有空窗。
+    3. ``max_age >= min_interval`` —— 窗口不得短于重采节流，否则每轮必有空窗；
+    4. ``collect_timeout <= max_age``（v0.13.25）—— 病态采集跑满 timeout
+       时发布周期必然超过有效期，快照必过期（旧 45>30 即此病）。
 
-    注意：这里比较的是**实测**采集耗时，不是 ``collect_timeout``。规格允许
-    ``max_age <= 30`` 而 ``collect_timeout`` 可达 60，故 ``max_age >= timeout``
-    无法作为不变量；病态的「采集跑满 timeout」由后续阶段的有界降级兜底。
+    注意：不变量 2 比较的是**预算**采集耗时；不变量 4 封顶病态上限，
+    两者合起来保证「采集耗时 + 重采间隔 ≤ max_age」可满足。
 
     返回 ``(coherent, reasons)``；``reasons`` 为可直出日志/测试断言的违规说明。
     """
@@ -246,6 +260,9 @@ def check_snapshot_budget(max_age: float, collect_timeout: float,
     if max_age < min_interval:
         reasons.append("有效期 %.1fs < 重采间隔 %.1fs：每轮必有不可信空窗"
                        % (max_age, min_interval))
+    if collect_timeout > max_age:
+        reasons.append("采集超时 %.1fs > 有效期 %.1fs：病态采集跑满必过期"
+                       % (collect_timeout, max_age))
     return (not reasons, tuple(reasons))
 
 
@@ -419,6 +436,8 @@ def is_full_snapshot(snapshot: Optional[NetworkHealthSnapshot]) -> bool:
     """
     if snapshot is None:
         return False
+    if getattr(snapshot, "partial", False):
+        return False            # 部分快照恒不完整，不得成为 LKG/AUTO 依据
     if getattr(snapshot, "system", None) is None:
         return False
     if getattr(snapshot, "ethernet", None) is None \
@@ -532,6 +551,8 @@ class TraySnapshotSource:
         self._spawn = spawn or _default_spawn
         self._log = log
         self._lock = threading.RLock()
+        #: 采集完成通知（wait_fresh 有界等待用；与 _lock 同一把锁）。
+        self._done_cond = threading.Condition(self._lock)
 
         self._snapshot: Optional[NetworkHealthSnapshot] = None
         self._snapshot_at: Optional[float] = None
@@ -713,9 +734,16 @@ class TraySnapshotSource:
             if (self._last_collect_finished_at is not None
                     and self._last_collect_duration
                     > max(self.min_interval, 5.0)):
+                # v0.13.25 间隔封顶：gap ≤ max_age - 上轮耗时，保证
+                # 「采集耗时 + 间隔 ≤ max_age」。旧 gap=min(30,耗时)
+                # 在耗时 26.4s 时发布周期 ~43-53s，快照必过期自锁。
+                # 耗时已 ≥ max_age 时 gap=0 立即重采（靠 DEGRADED/
+                # guard 等待兜底），不再人为拉长空窗。
                 gap = min(self.adaptive_gap_cap,
-                          self._last_collect_duration)
-                if (stamp - self._last_collect_finished_at) < gap:
+                          self._last_collect_duration,
+                          max(0.0, self.max_age
+                              - self._last_collect_duration))
+                if gap > 0 and (stamp - self._last_collect_finished_at) < gap:
                     self.throttled += 1
                     return False
             self._last_request_at = stamp
@@ -773,6 +801,14 @@ class TraySnapshotSource:
 
     def _run(self, task_id: int, generation: Tuple[Any, int],
              started_at: float) -> None:
+        try:
+            self._run_inner(task_id, generation, started_at)
+        finally:
+            with self._done_cond:
+                self._done_cond.notify_all()
+
+    def _run_inner(self, task_id: int, generation: Tuple[Any, int],
+                   started_at: float) -> None:
         """采集线程主体：异常一律转为 ``_error``，绝不向上抛。
 
         P7.5-1A 安全：完成时先核对 ``task_id == _active_task_id``，
@@ -833,7 +869,8 @@ class TraySnapshotSource:
                            % (generation, self.current_generation()))
                 return
             signature = snapshot_signature(snapshot)
-            if self._signature and signature != self._signature:
+            has_identity = any(idx is not None for idx, _ip in signature)
+            if has_identity and self._signature and signature != self._signature:
                 # 网络身份变化（DHCP / 出口接口变化）：作废此后所有在途结果
                 self.generation += 1
                 self._task_seq += 1
@@ -845,7 +882,8 @@ class TraySnapshotSource:
                 self._lkg_signature = ()
                 self._note("检测到网络身份变化 %r → %r：作废旧代次与 LKG"
                            % (self._signature, signature))
-            self._signature = signature
+            if has_identity:
+                self._signature = signature
             self._snapshot = snapshot
             self._snapshot_at = self._clock()
             self._snapshot_generation = self.current_generation()
@@ -914,6 +952,14 @@ class TraySnapshotSource:
             return ObservationResult(
                 snapshot=snapshot, trusted=False, reason=SNAPSHOT_COLLECT_ERROR,
                 detail=error, generation=snap_generation,
+                collected_at=collected_at, age=age,
+                complete=_is_complete(snapshot))
+        if getattr(snapshot, "partial", False):
+            reasons = "; ".join(getattr(snapshot, "partial_reasons", ())
+                                or ("必填采集失败",))
+            return ObservationResult(
+                snapshot=snapshot, trusted=False, reason=SNAPSHOT_PARTIAL,
+                detail=reasons, generation=snap_generation,
                 collected_at=collected_at, age=age,
                 complete=_is_complete(snapshot))
         if not is_full_snapshot(snapshot):
@@ -1017,6 +1063,60 @@ class TraySnapshotSource:
             result, stamp=stamp, current=current, lkg=lkg, lkg_at=lkg_at,
             lkg_external=lkg_external, lkg_signature=lkg_signature,
             signature=signature)
+
+    def wait_fresh(self, max_wait: float = GUARD_WAIT_MAX, *,
+                   accept_degraded: bool = True) -> ObservationResult:
+        """有界等待一轮采集刷新后返回观测（v0.13.25，guard 专用）。
+
+        - 已可信 / 已 DEGRADED 可用 ⇒ 立即返回，不等待；
+        - 否则发起（或共享在途的）**singleflight** 采集，最多等
+          ``max_wait`` 秒（钳到 [0, GUARD_WAIT_MAX]），新快照一发布
+          即返回最新观测；
+        - 超期返回当下观测，调用方记「采集未就绪」短退避、不计惩罚，
+          不得据此停放或升级第二档。
+
+        等待用真实单调时钟（guard 在工作线程执行）；采集本身仍由
+        ``request()`` 的单飞/限流/在途上限约束，多等待者不重复采集。
+        """
+        wait = max(0.0, min(GUARD_WAIT_MAX, float(max_wait)))
+
+        def usable(obs):
+            # DEGRADED 还须在第一档收紧窗口内才算可用；窗口外继续等
+            # 新采集发布，而不是立刻拿超窗 LKG 去撞硬护栏。
+            return obs.trusted or (
+                accept_degraded and obs.mode == MODE_DEGRADED
+                and obs.stale_for <= TIER1_DEGRADED_MAX_STALE)
+
+        observation = self.observe()
+        if usable(observation):
+            return observation
+        if wait <= 0:
+            return observation
+        with self._lock:
+            published_before = self.collect_count
+            errors_before = self.error_count + self.timeout_count
+        self.request()
+        deadline = time.monotonic() + wait
+        while True:
+            observation = self.observe()
+            if usable(observation):
+                return observation
+            with self._lock:
+                settled = (self.collect_count != published_before
+                           or self.error_count + self.timeout_count
+                           != errors_before)
+                collecting = self._collecting
+            if settled and not collecting:
+                return observation
+            if not collecting:
+                # 被 min_interval/自适应间隔限流：等间隔到期后重试发起，
+                # 而不是干等满上限（间隔已封顶，见 request()）。
+                self.request()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return self.observe()
+            with self._done_cond:
+                self._done_cond.wait(timeout=min(remaining, 0.25))
 
     def snapshot(self) -> Optional[NetworkHealthSnapshot]:
         """最近一次发布的快照（**不判可信度**；展示用）。"""

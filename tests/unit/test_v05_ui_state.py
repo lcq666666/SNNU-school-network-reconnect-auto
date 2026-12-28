@@ -510,7 +510,7 @@ def test_ui60_tray_ui_state_reflects_failover_and_epoch(monkeypatch):
     assert state.active_path == "ethernet" and state.standby_path == "wifi"
     assert state.wifi.field("Portal") == "需要认证"
     assert state.network_epoch == app.dual_path.network_epoch
-    assert state.uu.enabled is False, "默认安全档：UU 自动恢复关闭"
+    assert state.uu.enabled is True, "v0.13.25 默认：UU 自动恢复开启"
 
 
 def test_ui61_on_dashboard_posts_to_the_tk_queue(monkeypatch):

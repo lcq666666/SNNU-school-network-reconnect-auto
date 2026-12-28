@@ -120,8 +120,8 @@ def test_u71_b_03_to_dict_exposes_degradation_fields():
 
 @pytest.mark.parametrize("max_age,grace,expect_ok", [
     (30.0, 60.0, True),
-    (30.0, 18.0, True),        # 30+18 == 45+3，恰好覆盖病态采集周期
-    (30.0, 17.0, False),
+    (30.0, 18.0, True),
+    (30.0, 1.0, True),         # v0.13.25 timeout=18，总窗口 31 ≥ 21
     (30.0, 0.0, False),
     (30.0, -1.0, False),
     (30.0, 301.0, False),

@@ -84,8 +84,9 @@ from campus_windows import (DISCONNECTED_STATES, CredentialStore, ProxyControlle
 from campus_install import data_directory, migrate_config, previous_install_directory
 from campus_tray_failover import (MODE_ORDER, TrayFailoverBridge, light_snapshot,
                                   parse_lock, parse_mode, tray_mode_label)
-from campus_tray_observer import (MODE_DEGRADED, MODE_REFUSED,
-                                  ObservationResult, TraySnapshotSource,
+from campus_tray_observer import (GUARD_WAIT_MAX, MODE_DEGRADED, MODE_REFUSED,
+                                  TIER1_DEGRADED_MAX_STALE, ObservationResult,
+                                  TraySnapshotSource,
                                   is_auto_executable_snapshot,
                                   is_full_snapshot)
 from campus_failover import FailoverMode, FailoverPolicy, PATH_LABEL
@@ -221,14 +222,19 @@ HEARTBEAT_PUBLISH_MAX_WORKER_AGE = 240.0
 #: V0.3 P7.5-1 三轴观测：快照有效期 / 采集超时 / 采集最小间隔（秒）。
 #: 采集走**独立后台线程**（netdiag 的 PowerShell 只读管道），Tk 主线程不参与；
 #: 限流用于避免诊断进程堆积；过期或代次失效的快照一律不得用于 AUTO 决策。
-#: 阶段 A：与 DEFAULT_CONFIG / campus_tray_observer 保持同一组自洽值 (30/45/3)。
+#: v0.13.25：与 DEFAULT_CONFIG / campus_tray_observer 保持同一组自洽值
+#: (30/18/3)：采集预算耗时 ~12 + 间隔 3 ≤ max_age 30，timeout 18 < 30，
+#: 病态采集跑满也不再保证快照过期（旧 45>30、发布周期 ~43s 必过期）。
 #: 这三个常量只在 config **完全缺少对应键** 时兜底；正常路径由 DEFAULT_CONFIG 提供。
 SNAPSHOT_MAX_AGE = 30.0
-SNAPSHOT_COLLECT_TIMEOUT = 45.0
+SNAPSHOT_COLLECT_TIMEOUT = 18.0
 SNAPSHOT_MIN_INTERVAL = 3.0
 
 #: 旧版写入 tray_config.json 的「未定制默认预算」(max_age, timeout)。
-#: 该组合在真机上 100% 采集超时（P8 量化诊断），阶段 A 视为需迁移的旧默认值。
+#: (8,12) 在真机上 100% 采集超时（P8 量化诊断）；(30,45) 是 v0.13.24
+#: 及以前的默认，timeout>max_age 使假死后快照必过期。两者都视为需迁移
+#: 的旧默认值；其他组合是用户显式配置，不静默改写。
+LEGACY_SNAPSHOT_BUDGETS = frozenset({(8, 12), (30, 45)})
 LEGACY_SNAPSHOT_BUDGET = (8, 12)
 
 #: 托盘配置的完整键集合（保存时只写这些键，未知键永不落盘）。
@@ -256,7 +262,7 @@ DEFAULT_CONFIG = {
     "remote_defer_failback": True,    # 远程会话敏感期推迟自动切回（默认开启）
     "remote_probe_interval": 30,      # 远控探测最小间隔秒数（节流）
     # ---- V0.4-3：确认在线后唤起 UU 远程（方案 §3.3）----
-    "remote_restart_enabled": False,  # **默认关闭**：不主动调用即零副作用
+    "remote_restart_enabled": True,   # **默认开启**（v0.13.25 用户批准）：恢复验证通过后自动唤起 UU；显式关闭仍被尊重
     "remote_restart_cooldown": 300,   # 两次真实清退最小间隔秒数
     # ---- 恢复成功后 UU 健康检查：总外连 0 则重启 GameViewerService ----
     "uu_service_health_enabled": True,    # **默认开启**；仅恢复事件后触发
@@ -271,12 +277,10 @@ DEFAULT_CONFIG = {
     "watchdog_stale_after": 45,
     "watchdog_restart_limit": 3,
     # ---- V0.3 P7.5-1A：三轴观测参数（可配置，范围受限）----
-    # V0.7.1 阶段 A：旧默认 (8, 12, 3) 与真机实测采集 ~21.6s 矛盾 ⇒ 每轮必然
-    # 超时、SNAPSHOT_UNTRUSTED 长期自锁。改为规格区间内可用的 (30, 45, 3)：
-    # timeout 覆盖实测；max_age 覆盖「实测采集 + 重采间隔」= 24.6s。
-    # 依据：docs/P8真实环境验收手册_2026-10-15.md §2026-10-16 量化诊断 / 方案 A。
+    # v0.13.25 预算自洽 (30, 18, 3)：采集提速后预算耗时 ~12s，
+    # 12+3 ≤ max_age 30 且 timeout 18 < 30（旧 45 使发布周期 ~43s 必过期）。
     "snapshot_max_age": 30,           # 快照有效期（秒）；规格上限 30
-    "snapshot_timeout": 45,           # 单次采集超时（秒）；覆盖实测 21.6s
+    "snapshot_timeout": 18,           # 单次采集超时（秒）；覆盖预算耗时 ~12s
     "snapshot_interval": 3,           # 两次采集最小间隔（秒）
     # ---- V0.6：自动切换确认 / Clash 自愈 / UU 升级 ----
     "v06_auto_prompted": False,    # 是否已弹过一次智能自动确认
@@ -336,6 +340,26 @@ YYS_VALUE_TO_LABEL = {value: label for value, label in YYS_CHOICES}
 # --------------------------------------------------------------------------- #
 # 数据目录与配置路径（F13）
 # --------------------------------------------------------------------------- #
+def _system_proxy_signature() -> str:
+    """系统代理只读签名（开关+端点+PAC），供 LKG 零变化比较。
+
+    读取失败返回 ``proxy:unknown:<类型>``：与 LKG 时刻的成功签名必然
+    不等 ⇒ 第一档 DEGRADED 硬挡回（fail-closed）；两次都失败且类型
+    相同则视为未变。只读比较，**禁止**把旧签名/旧值写回注册表。
+    """
+    try:
+        from campus_resilience_windows import proxy_snapshot
+        values = proxy_snapshot()
+    except Exception as exc:  # noqa: BLE001 - 签名失败即未知，硬挡回
+        return "proxy:unknown:%s" % type(exc).__name__
+    parts = []
+    for name in ("ProxyEnable", "ProxyServer", "AutoConfigURL",
+                 "ProxyOverride"):
+        item = values.get(name) or {}
+        parts.append("%s=%r" % (name, item.get("value")))
+    return "proxy:" + ";".join(parts)
+
+
 def resolve_config_file() -> Path:
     """默认配置位置。
 
@@ -460,7 +484,7 @@ def _read_snapshot_keys(text: str) -> dict:
         "snapshot_interval": max(1, min(30, int(interval))),
     }
     if (values["snapshot_max_age"], values["snapshot_timeout"]) \
-            == LEGACY_SNAPSHOT_BUDGET:
+            in LEGACY_SNAPSHOT_BUDGETS:
         values["snapshot_max_age"] = DEFAULT_CONFIG["snapshot_max_age"]
         values["snapshot_timeout"] = DEFAULT_CONFIG["snapshot_timeout"]
     return values
@@ -470,7 +494,8 @@ def _read_remote_app_keys(text: str) -> dict:
     """读取 V0.4-3「确认在线后唤起 UU 远程」两键（非法值一律回退安全默认）。
 
     与 P6/P7 的读取器分开实现，保持既有读取器返回值稳定（既有测试按整字典断言）：
-    - ``remote_restart_enabled``：非 bool ⇒ **False**（默认关闭，fail-closed）；
+    - ``remote_restart_enabled``：非 bool ⇒ 默认值 **True**（v0.13.25
+      UU 自动恢复默认开，用户批准）；显式 False 仍被尊重；
     - ``remote_restart_cooldown``：限幅 60..3600s（防止把冷却压没或设成一天）。
     """
     raw = _raw_config(text)
@@ -1076,7 +1101,7 @@ class TrayApp:
                 gate_verifier=(
                     lambda request: self._build_path_verifier().verify_gate(request)),
                 uu_restart_enabled=lambda: bool(
-                    self.get_config().get("remote_restart_enabled", False)),
+                    self.get_config().get("remote_restart_enabled", True)),
                 refresh_active_verification=True,
                 # 与托盘其余接线同源：整合层与验证前置门共用**本进程**时钟
                 # （测试用 VirtualClock 替换 ``tray.time`` 时保持一致）。
@@ -1086,7 +1111,7 @@ class TrayApp:
             self.log.warning("双链路恢复整合层构造失败：%s", type(exc).__name__)
             return None
         self.dual_path = controller
-        restart_enabled = bool(self.get_config().get("remote_restart_enabled", False))
+        restart_enabled = bool(self.get_config().get("remote_restart_enabled", True))
         self.log.info("双链路恢复整合层已接线：接口受限验证 + 恢复协调器 + UU 恢复"
                       "（UU 自动恢复=%s；路由切换须先通过接口受限验证）",
                       "开启" if restart_enabled else "关闭")
@@ -1259,13 +1284,21 @@ class TrayApp:
 
         system_probe = self._last_system_probe
         cfg = self.get_config()
-        report = netdiag.collect_health(netdiag.PowerShellRunner(timeout=10))
+        # v0.13.25：health_batch 总预算 8s（首试+重试统一封顶，旧
+        # timeout=10 双倍重试最长 30s）；必填失败降级部分快照发布，
+        # 不再整轮丢弃拉长发布周期。探针超时 1.5s、两轴并行（evaluate）。
+        report = netdiag.collect_health(
+            netdiag.PowerShellRunner(timeout=8), allow_partial=True)
         # 网关不开放 80/443 很常见。端口探测只用于详细诊断，不参与健康判定。
-        return evaluate(report, WindowsProbeEngine(timeout=2), parallel_probes=True,
-                        system_probe=(lambda: system_probe) if system_probe is not None else None,
-                        portal_probe=lambda alias, scoped: engine.probe_snnu_portal(
-                            scoped, alias, cfg.get("ssid") or "SNNU", cfg.get("port")),
-                        config=engine._load_adapters_config(), gateway_ports=())
+        snapshot = evaluate(
+            report, WindowsProbeEngine(timeout=1.5), parallel_probes=True,
+            system_probe=(lambda: system_probe) if system_probe is not None else None,
+            portal_probe=lambda alias, scoped: engine.probe_snnu_portal(
+                scoped, alias, cfg.get("ssid") or "SNNU", cfg.get("port")),
+            config=engine._load_adapters_config(), gateway_ports=())
+        snapshot.proxy_signature = tuple(snapshot.proxy_signature) + (
+            _system_proxy_signature(),)
+        return snapshot
 
     def _observe_snapshot(self, now: Optional[float] = None) -> ObservationResult:
         """发起（必要时）并读取一次三轴观测；**永不阻塞**。
@@ -1386,7 +1419,7 @@ class TrayApp:
             else:
                 self.log.info("三轴快照不可信（%s）：本轮不执行任何网络副作用",
                               reason)
-        elif self.config.get("remote_restart_enabled", False):
+        elif self.config.get("remote_restart_enabled", True):
             with self._uu_state_lock():
                 already_outage = bool(getattr(self, "_v06_had_outage", False))
             if (not already_outage
@@ -1542,7 +1575,7 @@ class TrayApp:
 
         def recheck():
             current = controller.status()
-            if (not self.config.get("remote_restart_enabled", False)
+            if (not self.config.get("remote_restart_enabled", True)
                     or current.network_epoch != request.network_epoch
                     or current.active_path != request.active_path):
                 return False, "UU 恢复开关或活动网络已变化"
@@ -2577,7 +2610,7 @@ class TrayApp:
 
     def on_toggle_remote_restart(self, icon=None, item=None):
         self.apply_remote_restart(
-            not bool(self.config.get("remote_restart_enabled", False)))
+            not bool(self.config.get("remote_restart_enabled", True)))
 
     def _get_remote_app_ops(self):
         """惰性构建真实清退能力（**默认关闭时不构建、不探测**）。
@@ -3453,7 +3486,7 @@ class TrayApp:
                 self.set_state("offline", "公网探测失败（%d/%d）"
                                % (self.state["failures"], threshold))
             return self._next_probe_time(now)
-        if self.config.get("remote_restart_enabled", False):
+        if self.config.get("remote_restart_enabled", True):
             with self._uu_state_lock():
                 already_outage = bool(getattr(self, "_v06_had_outage", False))
             if not already_outage:
@@ -4493,11 +4526,13 @@ class TrayApp:
             return repaired
         from dataclasses import replace
         detail = getattr(reset, "detail", "") or "本机无线会话重建未能完成"
-        if getattr(reset, "error", None) == "E_POST_GUARD_BLOCKED":
-            # POST 未发出：如实标记，控制器按门控挡回分级重试，
-            # 不得记为第一档已执行、不得据此升级第二档。
+        if getattr(reset, "error", None) in ("E_POST_GUARD_BLOCKED",
+                                            "E_COLLECT_NOT_READY"):
+            # POST 未发出：如实标记。门控挡回按分级重试；采集未就绪
+            # 短退避不计惩罚（v0.13.25）。两者都不得记为第一档已
+            # 执行、不得据此升级第二档。
             return replace(result, no_login_sent=True,
-                           error_code="E_POST_GUARD_BLOCKED",
+                           error_code=reset.error,
                            detail="%s；无线会话重建：%s" % (result.detail, detail))
         return replace(result, no_login_sent=False, detail="%s；无线会话重建：%s" % (result.detail, detail))
 
@@ -4521,22 +4556,70 @@ class TrayApp:
 
         if not allowed():
             return None
+        # 清除上一轮子原因，避免把旧挡回原因误记到本轮（留痕准确性）。
+        self._portal_post_guard_reason = ""
+        self._wifi_gate_reason = ""
 
         def observe_fresh():
-            # 差距补（2026-12-28）：旧路径只 observe() 缓存快照，
-            # 从不请求新采集——采集器一旦过期/不可信便永远不可信，
-            # 形成死锁。_observe_snapshot 会（非阻塞）发起采集，
-            # 下一轮分级重试即可拿到可信快照，自包含恢复。
+            # v0.13.25 guard 有界等待刷新：快照不可信时不再立刻挡回，
+            # 而是 singleflight 等待一轮采集完成（上限 GUARD_WAIT_MAX
+            # 秒，多等待者共享同一轮）。第一档接受收紧窗口内的
+            # DEGRADED LKG；第二档 accept_degraded=False，维持
+            # trusted 硬门，只等新鲜可信快照。超期由调用方记
+            # 「采集未就绪」短退避、不计惩罚。
+            source_fn = getattr(self, "snapshot_source", None)
+            source = source_fn() if callable(source_fn) else None
+            wait_fresh = getattr(source, "wait_fresh", None)
+            if callable(wait_fresh):
+                observation = wait_fresh(
+                    GUARD_WAIT_MAX, accept_degraded=not disconnect)
+                self.last_observation = observation
+                return observation
             observe = getattr(self, "_observe_snapshot", None)
             if callable(observe):
                 return observe(time.monotonic())
-            return self.snapshot_source().observe(time.monotonic())
+            return source.observe(time.monotonic())
 
         def snapshot_reason(observation):
             bits = [str(getattr(observation, "reason", "") or ""),
                     str(getattr(observation, "detail", "") or ""),
                     str(getattr(observation, "mode", "") or "")]
             return "/".join(bit for bit in bits if bit) or "原因未记录"
+
+        _SOFT_REASONS = {"STALE", "COLLECTING", "COLLECT_ERROR",
+                         "COLLECT_TIMEOUT", "PARTIAL", "NO_DATA"}
+
+        def collect_not_ready(observation):
+            """等待超期后仍不可信且属采集链路软失败 ⇒ 采集未就绪。
+
+            硬失败（结构不完整/代次真失效/外部快照）不算采集未就绪，
+            仍走门控挡回分级，避免无限短退避掩盖真问题。
+            """
+            if getattr(observation, "trusted", False):
+                return False
+            if (not disconnect
+                    and getattr(observation, "mode", "") == MODE_DEGRADED
+                    and getattr(observation, "stale_for", 0.0)
+                    <= TIER1_DEGRADED_MAX_STALE):
+                return False
+            return str(getattr(observation, "reason", "")).upper() \
+                in _SOFT_REASONS
+
+        def blocked_result(observation, where):
+            from campus_snnu import BackupLinkResult
+            reason = snapshot_reason(observation)
+            if collect_not_ready(observation):
+                self.log.info("[无线会话恢复] %s采集未就绪（%s），等待 "
+                              "%.0fs 后仍未刷新，短退避重试、不计惩罚"
+                              % (where, reason, GUARD_WAIT_MAX))
+                return BackupLinkResult(
+                    error="E_COLLECT_NOT_READY",
+                    detail="采集未就绪（%s）：%s" % (where, reason))
+            self.log.info("[无线会话恢复] %s快照不可信（%s），保留现有会话"
+                          % (where, reason))
+            return BackupLinkResult(
+                error="E_POST_GUARD_BLOCKED",
+                detail="网络快照不可信（%s）：%s" % (where, reason))
 
         target_ssid = (self.get_config().get("ssid") or "SNNU").strip()
         runner = netdiag.PowerShellRunner(timeout=10)
@@ -4557,9 +4640,29 @@ class TrayApp:
                 return None
 
             self._wifi_gate_reason = ""
+            degraded = False
             if not getattr(observation, "trusted", False):
-                return fail("网络快照不可信（%s）" % snapshot_reason(observation))
-            snapshot = getattr(observation, "snapshot", None)
+                # v0.13.25 第一档 DEGRADED LKG 强护栏：仅无注销第一档
+                # 可凭 LKG 继续，且窗口收紧（stale_for ≤30s，即 LKG
+                # 年龄 ≤60s）；实时 collect_health/源IP/SSID/适配器/
+                # 代理-TUN 零变化在下方逐项硬复核，LKG 旧值只读比较、
+                # 禁止回写。第二档维持 trusted 硬门，不进此分支。
+                lkg = getattr(observation, "lkg_snapshot", None)
+                if not tier1 or getattr(observation, "mode", "") != MODE_DEGRADED \
+                        or lkg is None:
+                    return fail("网络快照不可信（%s）"
+                                % snapshot_reason(observation))
+                if getattr(observation, "stale_for", 0.0) \
+                        > TIER1_DEGRADED_MAX_STALE:
+                    return fail("采集未就绪：DEGRADED LKG 超收紧窗口"
+                                "（stale_for=%.0fs>%.0fs，%s）"
+                                % (observation.stale_for,
+                                   TIER1_DEGRADED_MAX_STALE,
+                                   snapshot_reason(observation)))
+                snapshot = lkg
+                degraded = True
+            else:
+                snapshot = getattr(observation, "snapshot", None)
             wifi = getattr(snapshot, "wifi", None)
             egress = getattr(getattr(snapshot, "system", None), "egress", None)
             eth = getattr(snapshot, "ethernet", None)
@@ -4575,7 +4678,44 @@ class TrayApp:
             if wifi is None:
                 return fail("快照缺少 Wi-Fi 接口")
             if wifi.if_index != expected.if_index or wifi.source_ip != expected.source_ip:
-                return fail("Wi-Fi 接口或地址已变化")
+                return fail("Wi-Fi 接口或地址已变化（快照 %s/%s，期望 %s/%s）"
+                            % (wifi.if_index, wifi.source_ip,
+                               expected.if_index, expected.source_ip))
+            if degraded:
+                # 实时硬复核（不信 LKG 旧值）：源IP/物理适配器/代理-TUN
+                # 签名必须与当前 collect_health 报告逐项一致。SSID 在
+                # 函数末尾实时复核。任一不一致即挡回并记录子原因。
+                realtime_ip = engine._wifi_source_ip(report, wifi.if_index)
+                if realtime_ip != wifi.source_ip:
+                    return fail("DEGRADED 实时源IP不一致（LKG %s，实时 %s）"
+                                % (wifi.source_ip, realtime_ip or "无"))
+                realtime_adapter = next(
+                    (item for item in report.adapters
+                     if item.if_index == wifi.if_index
+                     and item.name == wifi.interface), None)
+                if (realtime_adapter is None
+                        or realtime_adapter.media != "wifi"
+                        or realtime_adapter.virtual is True):
+                    return fail("DEGRADED 实时物理 Wi-Fi 适配器无法确认"
+                                "（ifIndex=%s 接口=%s）"
+                                % (wifi.if_index, wifi.interface))
+                from campus_network import proxy_tun_signature
+                lkg_signature = tuple(
+                    getattr(snapshot, "proxy_signature", ()) or ())
+                if not lkg_signature:
+                    return fail("DEGRADED LKG 无代理/TUN 签名，无法零变化核对")
+                realtime_signature = proxy_tun_signature(report) + (
+                    _system_proxy_signature(),)
+                if realtime_signature != lkg_signature:
+                    changed = sorted(
+                        set(realtime_signature) ^ set(lkg_signature))
+                    return fail("DEGRADED 代理/TUN 相对 LKG 已变化（%s），"
+                                "禁止凭旧快照放行"
+                                % ("；".join(changed) or "签名顺序/构成变化"))
+                self.log.info("[无线会话恢复] 第一档 DEGRADED LKG 放行"
+                              "（stale_for=%.0fs，实时源IP/适配器/代理-TUN"
+                              "零变化已核对，旧值未回写）"
+                              % getattr(observation, "stale_for", 0.0))
             if route_kind == "other":
                 return fail("Portal 路由走其他物理接口")
             if route_kind not in ("wifi", "tunnel"):
@@ -4625,26 +4765,48 @@ class TrayApp:
         started = time.monotonic()
         try:
             initial = observe_fresh()
-            if not getattr(initial, "trusted", False):
-                self.log.info("[无线会话恢复] 网络快照不可信（%s），已请求"
-                              "重新采集，保留现有会话并分级重试"
-                              % snapshot_reason(initial))
-                return None
-            snapshot = getattr(initial, "snapshot", None)
+            if not getattr(initial, "trusted", False) and not (
+                    not disconnect
+                    and getattr(initial, "mode", "") == MODE_DEGRADED
+                    and getattr(initial, "lkg_snapshot", None) is not None
+                    and getattr(initial, "stale_for", 0.0)
+                    <= TIER1_DEGRADED_MAX_STALE):
+                return blocked_result(initial, "初始核对")
+            snapshot = (getattr(initial, "snapshot", None)
+                        if getattr(initial, "trusted", False)
+                        else getattr(initial, "lkg_snapshot", None))
             wifi = getattr(snapshot, "wifi", None)
             if wifi is None:
-                self.log.info("[无线会话恢复] 快照缺少 Wi-Fi 接口，保留现有会话")
+                self.log.info("[无线会话恢复] 快照缺少 Wi-Fi 接口"
+                              "（%s），保留现有会话"
+                              % snapshot_reason(initial))
                 return None
             original = getattr(self, "_last_auth_binding", None)
             if original is not None and original != (wifi.if_index, wifi.source_ip, wifi.interface):
-                self.log.info("[无线会话恢复] 认证后无线地址已变化，等待新一轮认证")
+                self.log.info("[无线会话恢复] 认证后无线地址已变化"
+                              "（认证时 %r，当前 %r），等待新一轮认证"
+                              % (original, (wifi.if_index, wifi.source_ip,
+                                            wifi.interface)))
                 return None
             report = netdiag.collect_health(netdiag.PowerShellRunner(timeout=10))
             selected = current_wifi(initial, wifi, report, tier1=not disconnect)
             if selected is None:
+                reason = (getattr(self, "_wifi_gate_reason", "")
+                          or "原因未记录")
                 self.log.info("[无线会话恢复] 活动出口核对未通过（%s），保留现有会话"
-                              % (getattr(self, "_wifi_gate_reason", "") or "原因未记录"))
-                return None
+                              % reason)
+                # 子原因传播：采集未就绪短退避不计惩罚，其余门控挡回
+                # 分级退避；不再返回 None 让控制器无原因计挡回。
+                from campus_snnu import BackupLinkResult
+                soft = reason.startswith("采集未就绪") or (
+                    "网络快照不可信" in reason and any(
+                        token in reason.upper() for token in (
+                            "STALE", "COLLECTING", "COLLECT_ERROR",
+                            "COLLECT_TIMEOUT", "PARTIAL", "NO_DATA")))
+                return BackupLinkResult(
+                    error=("E_COLLECT_NOT_READY" if soft
+                           else "E_POST_GUARD_BLOCKED"),
+                    detail="活动出口核对未通过：%s" % reason)
             snapshot, wifi = selected
             request = path_request_from_snapshot(snapshot, "wifi")
             if request is None:
@@ -4675,19 +4837,33 @@ class TrayApp:
                 nonlocal stage
                 stage = "二次网卡与路由核对"
                 if not allowed():
+                    self.log.info("[无线会话恢复] 二次核对时恢复未启用或已取消")
                     return False
                 fresh = observe_fresh()
                 current_report = netdiag.collect_health(netdiag.PowerShellRunner(timeout=10))
                 current = current_wifi(fresh, wifi, current_report, tier1=not disconnect)
                 if current is None:
+                    self.log.info("[无线会话恢复] 二次核对未通过（%s），保留原会话"
+                                  % (getattr(self, "_wifi_gate_reason", "")
+                                     or "原因未记录"))
                     return False
                 fresh_snapshot, fresh_wifi = current
                 if (fresh_wifi.if_index != wifi.if_index
                         or fresh_wifi.source_ip != wifi.source_ip
                         or engine._wifi_source_ip(current_report, wifi.if_index) != wifi.source_ip):
+                    self.log.info("[无线会话恢复] 二次核对 Wi-Fi 身份/源IP"
+                                  "已变化（%s/%s→%s/%s，实时源IP %s）"
+                                  % (wifi.if_index, wifi.source_ip,
+                                     fresh_wifi.if_index, fresh_wifi.source_ip,
+                                     engine._wifi_source_ip(
+                                         current_report, wifi.if_index) or "无"))
                     return False
                 fresh_request = path_request_from_snapshot(fresh_snapshot, "wifi")
                 if fresh_request is None:
+                    self.log.info("[无线会话恢复] 二次核对缺少接口绑定信息"
+                                  "（%s），保留原会话"
+                                  % (path_request_failure_reason(
+                                      fresh_snapshot, "wifi") or "原因未记录"))
                     return False
                 stage = "第二轮绑定公网验证"
                 second = self._verify_fresh(fresh_request)
@@ -4741,8 +4917,10 @@ class TrayApp:
                         return block("当前物理 Wi-Fi 适配器无法确认")
                     if engine.wifi_state(wifi.interface)[0] != target_ssid:
                         return block("当前 SSID 不是目标校园网")
-                except Exception as exc:  # noqa: BLE001 - 异常即挡回并留类型
-                    return block("安全复核异常（%s）" % type(exc).__name__)
+                except Exception as exc:  # noqa: BLE001 - 异常即挡回并留子原因
+                    return block("安全复核异常（%s：%s）"
+                                 % (type(exc).__name__,
+                                    str(exc)[:160] or "无详情"))
                 if not disconnect:
                     return True
                 from campus_hot_standby import _check_safe_remote, _wifi_ipv6_addresses
@@ -4760,8 +4938,17 @@ class TrayApp:
                               or "原因未记录")
                     self.log.info("[无线会话恢复] 重新登录前安全复核未通过"
                                   "（%s），中止 POST，未消耗冷却" % reason)
+                    # 采集未就绪单独标记：短退避不计惩罚（v0.13.25）；
+                    # 其余门控挡回维持分级退避/停放报警。
+                    error = ("E_COLLECT_NOT_READY"
+                             if reason.startswith("采集未就绪")
+                             or "网络快照不可信" in reason and any(
+                                 token in reason.upper() for token in (
+                                     "STALE", "COLLECTING", "COLLECT_ERROR",
+                                     "COLLECT_TIMEOUT", "PARTIAL", "NO_DATA"))
+                             else "E_POST_GUARD_BLOCKED")
                     return BackupLinkResult(
-                        error="E_POST_GUARD_BLOCKED",
+                        error=error,
                         detail="重新登录前安全复核未通过：%s" % reason)
                 kwargs = dict(standby=False, reconnect_wifi=False, force_login=True)
                 try:
@@ -4801,7 +4988,7 @@ class TrayApp:
                     reset_interval = 7200
                 else:
                     journal = data_directory() / "wireless-session-reset.json"
-                return reset_wireless_session(
+                outcome = reset_wireless_session(
                     session=session, wifi=wifi, mac=adapter.mac, account=account,
                     journal=journal,
                     primary_ready=failure_still_confirmed,
@@ -4811,9 +4998,25 @@ class TrayApp:
                     preflight=lambda: portal_post_guard(None),
                     log=self.log.info,
                     **({"disconnect_first": True} if disconnect else {}))
+                if outcome is None:
+                    # preflight/二次核对因采集未就绪中止时 reset 返回
+                    # None；把子原因传播为 E_COLLECT_NOT_READY，短退避
+                    # 不计惩罚，而不是让控制器按 renewed=None 计挡回。
+                    reason = (getattr(self, "_portal_post_guard_reason", "")
+                              or getattr(self, "_wifi_gate_reason", ""))
+                    if reason.startswith("采集未就绪") or (
+                            "网络快照不可信" in reason and any(
+                                token in reason.upper() for token in (
+                                    "STALE", "COLLECTING", "COLLECT_ERROR",
+                                    "COLLECT_TIMEOUT", "PARTIAL", "NO_DATA"))):
+                        from campus_snnu import BackupLinkResult
+                        return BackupLinkResult(
+                            error="E_COLLECT_NOT_READY",
+                            detail="采集未就绪（POST 未发出）：%s" % reason)
+                return outcome
         except Exception as exc:
             self.log.warning(f"[无线会话恢复] {stage}未完成，已用 {time.monotonic() - started:.1f} 秒，"
-                             f"原因 {type(exc).__name__}")
+                             f"原因 {type(exc).__name__}：{str(exc)[:160] or '无详情'}")
             return None
 
     def _verify_lifeline_paths(self, primary, alternate, *, on_missing_evidence=None,
@@ -6387,7 +6590,7 @@ class TrayApp:
                                  self.config.get("remote_defer_failback", True))),
             pystray.MenuItem("连上后唤起 UU 远程后台", self.on_toggle_remote_restart,
                              checked=lambda item: bool(
-                                 self.config.get("remote_restart_enabled", False))),
+                                 self.config.get("remote_restart_enabled", True))),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("立即重连", self.on_reconnect),
             pystray.MenuItem(self._pause_text, self.on_toggle_pause),
@@ -6614,7 +6817,7 @@ class TrayApp:
             value=bool(self.config.get("remote_defer_failback", True)))
         # V0.4-3 / V0.5-3：确认真正连通后清退重启 UU 远程（默认关闭）。
         v_restart = tk.BooleanVar(
-            value=bool(self.config.get("remote_restart_enabled", False)))
+            value=bool(self.config.get("remote_restart_enabled", True)))
         v_restart_cd = tk.IntVar(
             value=self._int_or(self.config.get("remote_restart_cooldown"), 300))
         # V0.3 P7.5-1A：三轴观测参数（阶段 A 起回退值统一取 DEFAULT_CONFIG）。
@@ -6847,7 +7050,7 @@ class TrayApp:
             "remote_defer_failback": bool(
                 self.config.get("remote_defer_failback", True)),
             "remote_restart_enabled": bool(
-                self.config.get("remote_restart_enabled", False)),
+                self.config.get("remote_restart_enabled", True)),
             "remote_restart_cooldown": self._int_or(
                 self.config.get("remote_restart_cooldown"), 300),
             "snapshot_max_age": self._int_or(

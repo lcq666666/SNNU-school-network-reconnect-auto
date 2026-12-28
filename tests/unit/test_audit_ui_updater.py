@@ -173,7 +173,7 @@ def test_settings_snapshot_defaults_and_decline_restores_previous_mode(qapp, mon
         SPEC_BY_KEY["snapshot_max_age"].default,
         SPEC_BY_KEY["snapshot_timeout"].default,
         SPEC_BY_KEY["snapshot_interval"].default,
-    ) == (30, 45, 3)
+    ) == (30, 18, 3)
     assert SPEC_BY_KEY["snapshot_max_age"].maximum == 30
     assert SPEC_BY_KEY["snapshot_interval"].maximum == 30
 
