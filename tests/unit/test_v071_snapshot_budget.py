@@ -29,8 +29,8 @@ from tests.fakes import VirtualClock
 
 ETH_IF = 12
 WIFI_IF = 14
-MEASURED = 21.6          # P8 受控实验实测中位耗时（秒）
-NEW_BUDGET = {"max_age": 30.0, "collect_timeout": 45.0, "min_interval": 3.0}
+MEASURED = 12.0          # v0.13.25 采集预算耗时（提速后病态上限，秒）
+NEW_BUDGET = {"max_age": 30.0, "collect_timeout": 18.0, "min_interval": 3.0}
 LEGACY_BUDGET = {"max_age": 8.0, "collect_timeout": 12.0, "min_interval": 3.0}
 
 
@@ -63,8 +63,8 @@ def _source(clock, jobs, budget, *, collect=None, max_inflight=8):
 
 
 def _simulate_slow_cycle(budget, *, duration=MEASURED,
-                         tick_times=(8.0, 15.0, 20.0, 24.0)):
-    """按虚拟时钟重放「一次预热发布 + 一次 21.6s 慢采集」。
+                         tick_times=(5.0, 7.0, 9.0)):
+    """按虚拟时钟重放「一次预热发布 + 一次 12s 预算采集」。
 
     返回 ``(source, ticks, final)``；``ticks`` 为慢采集在途期间各节拍的观测，
     ``final`` 为采集完成后的观测。全程零真实 sleep / 零真实线程。
@@ -103,13 +103,13 @@ def test_u71_a_01_module_defaults_are_coherent():
     assert coherent, reasons
     assert reasons == ()
     assert (tso.DEFAULT_MAX_AGE, tso.DEFAULT_COLLECT_TIMEOUT,
-            tso.DEFAULT_MIN_INTERVAL) == (30.0, 45.0, 3.0)
+            tso.DEFAULT_MIN_INTERVAL) == (30.0, 18.0, 3.0)
 
 
 def test_u71_a_02_tray_defaults_match_observer_and_are_coherent():
     cfg = tray.DEFAULT_CONFIG
     assert (cfg["snapshot_max_age"], cfg["snapshot_timeout"],
-            cfg["snapshot_interval"]) == (30, 45, 3)
+            cfg["snapshot_interval"]) == (30, 18, 3)
     assert float(cfg["snapshot_max_age"]) == tso.DEFAULT_MAX_AGE
     assert float(cfg["snapshot_timeout"]) == tso.DEFAULT_COLLECT_TIMEOUT
     assert float(cfg["snapshot_interval"]) == tso.DEFAULT_MIN_INTERVAL
@@ -120,19 +120,22 @@ def test_u71_a_02_tray_defaults_match_observer_and_are_coherent():
 
 
 def test_u71_a_03_legacy_budget_is_provably_incoherent():
-    coherent, reasons = tso.check_snapshot_budget(8.0, 12.0, 3.0)
+    coherent, reasons = tso.check_snapshot_budget(
+        8.0, 12.0, 3.0, measured_collect=21.6)  # P8 旧实测
     assert coherent is False
-    assert len(reasons) == 2                 # 预算不足 + 有效期不足
+    # 预算不足 + 有效期不足 + timeout>max_age（v0.13.25 新增）
+    assert len(reasons) == 3
     assert any("必然超时" in text for text in reasons)
     assert any("STALE" in text for text in reasons)
 
 
 @pytest.mark.parametrize("budget, coherent_expected", [
-    ((30.0, 45.0, 3.0), True),
-    ((24.6, 45.0, 3.0), True),             # 恰好等于实测周期，边界含等号
-    ((24.5, 45.0, 3.0), False),
-    ((30.0, 21.5, 3.0), False),            # 预算低于实测
-    ((2.0, 45.0, 3.0), False),             # 有效期短于重采间隔
+    ((30.0, 18.0, 3.0), True),             # v0.13.25 默认预算
+    ((15.0, 15.0, 3.0), True),             # 恰好等于预算周期，边界含等号
+    ((14.9, 18.0, 3.0), False),            # 有效期覆盖不了预算周期
+    ((30.0, 45.0, 3.0), False),            # 旧默认 timeout>max_age 必过期
+    ((30.0, 11.5, 3.0), False),            # 预算低于预算耗时
+    ((2.0, 18.0, 3.0), False),             # 有效期短于重采间隔
 ])
 def test_u71_a_04_checker_boundaries(budget, coherent_expected):
     coherent, reasons = tso.check_snapshot_budget(*budget)
@@ -140,10 +143,10 @@ def test_u71_a_04_checker_boundaries(budget, coherent_expected):
 
 
 def test_u71_a_05_checker_is_pure_and_supports_custom_measurement():
-    first = tso.check_snapshot_budget(30.0, 45.0, 3.0)
-    assert tso.check_snapshot_budget(30.0, 45.0, 3.0) == first
+    first = tso.check_snapshot_budget(30.0, 18.0, 3.0)
+    assert tso.check_snapshot_budget(30.0, 18.0, 3.0) == first
     # 更快的真机 ⇒ 预算要求随之下降（注入式实测值，零 I/O）
-    coherent, _ = tso.check_snapshot_budget(10.0, 12.0, 1.0,
+    coherent, _ = tso.check_snapshot_budget(10.0, 9.0, 1.0,
                                             measured_collect=5.0)
     assert coherent is True
 
@@ -153,7 +156,7 @@ def test_u71_a_05_checker_is_pure_and_supports_custom_measurement():
 # --------------------------------------------------------------------------- #
 def test_u71_a_06_new_budget_publishes_slow_collect_without_stale_window():
     source, ticks, final = _simulate_slow_cycle(NEW_BUDGET)
-    assert source.timeout_count == 0, "21.6s 采集不应触发 45s 超时"
+    assert source.timeout_count == 0, "12s 预算采集不应触发 18s 超时"
     assert source.collect_count == 2, "慢采集结果必须被发布"
     assert source.error_count == 0
     assert all(obs.trusted for obs in ticks), \
@@ -164,7 +167,7 @@ def test_u71_a_06_new_budget_publishes_slow_collect_without_stale_window():
 
 
 def test_u71_a_07_legacy_budget_reproduces_permanent_untrusted():
-    source, ticks, final = _simulate_slow_cycle(LEGACY_BUDGET)
+    source, ticks, final = _simulate_slow_cycle(LEGACY_BUDGET, duration=21.6)
     assert source.timeout_count >= 1, "旧 12s 预算必须复现采集超时"
     assert source.collect_count == 1, "旧预算下快照永远发布不出来（P8 实测）"
     assert tso.SNAPSHOT_STALE in [obs.reason for obs in ticks], \
@@ -195,7 +198,7 @@ def test_u71_a_09_collect_timeout_is_still_fail_closed():
     jobs = []
     source = _source(clock, jobs, NEW_BUDGET, max_inflight=1)
     assert source.request(0.0) is True
-    clock.advance(46.0)                     # > collect_timeout(45)
+    clock.advance(19.0)                     # > collect_timeout(18)
     source.request(clock.now)
     observation = source.observe(clock.now)
     assert source.timeout_count == 1
@@ -269,7 +272,7 @@ def test_u71_a_13_legacy_on_disk_config_is_migrated():
     raw = {"snapshot_max_age": 8, "snapshot_timeout": 12,
            "snapshot_interval": 3}
     values = tray._read_snapshot_keys(json.dumps(raw))
-    assert (values["snapshot_max_age"], values["snapshot_timeout"]) == (30, 45)
+    assert (values["snapshot_max_age"], values["snapshot_timeout"]) == (30, 18)
     coherent, reasons = tso.check_snapshot_budget(
         values["snapshot_max_age"], values["snapshot_timeout"],
         values["snapshot_interval"])
@@ -279,7 +282,7 @@ def test_u71_a_13_legacy_on_disk_config_is_migrated():
 @pytest.mark.parametrize("raw", [
     {"snapshot_max_age": 9, "snapshot_timeout": 12, "snapshot_interval": 3},
     {"snapshot_max_age": 8, "snapshot_timeout": 20, "snapshot_interval": 3},
-    {"snapshot_max_age": 30, "snapshot_timeout": 45, "snapshot_interval": 3},
+    {"snapshot_max_age": 30, "snapshot_timeout": 20, "snapshot_interval": 3},
 ])
 def test_u71_a_14_explicit_user_config_is_not_rewritten(raw):
     values = tray._read_snapshot_keys(json.dumps(raw))

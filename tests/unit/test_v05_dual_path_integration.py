@@ -906,11 +906,11 @@ def test_t01_tray_installs_verification_gate_as_the_single_side_effect_gate(monk
     assert app.failover.manager.scheduler is app.dual_path.gate
 
 
-def test_t02_tray_default_config_keeps_uu_recovery_disabled(monkeypatch):
-    """默认安全档：``remote_restart_enabled=False`` ⇒ UU 自动恢复关闭（只登记）。"""
+def test_t02_tray_default_config_uu_recovery_enabled(monkeypatch):
+    """v0.13.25 默认开启：``remote_restart_enabled=True`` ⇒ UU 自动恢复开启。"""
     app = _make_tray(monkeypatch)
-    assert tray.DEFAULT_CONFIG["remote_restart_enabled"] is False
-    assert app.dual_path.status().uu_enabled is False
+    assert tray.DEFAULT_CONFIG["remote_restart_enabled"] is True
+    assert app.dual_path.status().uu_enabled is True
 
 
 def test_t03_tray_untrusted_snapshot_requests_no_verification(monkeypatch):

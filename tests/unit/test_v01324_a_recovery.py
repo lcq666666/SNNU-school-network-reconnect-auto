@@ -243,9 +243,12 @@ def test_snapshot_untrusted_requests_recollect_and_logs_reason(
     tray, app, repairs, state = _tray_app(
         monkeypatch, tmp_path, observations=[False], logs=logs)
     outcome = tray.TrayApp._reset_degraded_wifi_session(app, degraded())
-    assert outcome is None and repairs == []
+    # v0.13.25：等待超期仍 stale ⇒ 采集未就绪（短退避不计惩罚），
+    # 不再返回 None 让控制器按挡回计惩罚/停放。
+    assert outcome.error == "E_COLLECT_NOT_READY" and repairs == []
+    assert "stale" in outcome.detail
     assert state["collect_requests"] >= 1
-    assert any("网络快照不可信（stale" in line for line in logs)
+    assert any("采集未就绪" in line and "stale" in line for line in logs)
     assert not (tmp_path / "wireless-session-reset.json").exists()
 
 
@@ -265,7 +268,8 @@ def test_portal_post_guard_logs_subreason_and_no_journal(
     outcome = tray.TrayApp._reset_degraded_wifi_session(app, degraded())
     # Preflight passed, snapshot went untrusted before relogin:
     # guard blocks with sub-reason, repair/POST never runs.
-    assert outcome.error == "E_POST_GUARD_BLOCKED" and repairs == []
+    # stale 属采集未就绪：短退避不计惩罚（v0.13.25），子原因仍留痕。
+    assert outcome.error == "E_COLLECT_NOT_READY" and repairs == []
     assert "网络快照不可信" in outcome.detail
     assert any("portal_post_guard 挡回" in line
                and "网络快照不可信" in line for line in logs)

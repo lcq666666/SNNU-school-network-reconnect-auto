@@ -212,7 +212,7 @@ class CampusMainWindow(QMainWindow):
         demo_config = {
             "lifeline_enabled": True, "autostart": True,
             "allow_manual_proxy_recovery": True,
-            "remote_restart_enabled": False, "yys": "mobile",
+            "remote_restart_enabled": True, "yys": "mobile",
             "update_check_enabled": True,
         }
         effective_config = config if config is not None else demo_config

@@ -1051,17 +1051,28 @@ class DiagReport:
         return "\n".join(lines)
 
 
-def collect_wifi_binding(runner: Any) -> DiagReport:
+def collect_wifi_binding(runner: Any, *, allow_partial: bool = False) -> DiagReport:
     """Collect the local adapter, address and DNS facts needed for binding."""
-    return _collect_health(runner, include_routes=False)
+    return _collect_health(runner, include_routes=False,
+                           allow_partial=allow_partial)
 
 
-def collect_health(runner: Any) -> DiagReport:
-    """只采集接口健康评估所需的 Windows 数据。Windows 使用单次批量查询。"""
-    return _collect_health(runner, include_routes=True)
+def collect_health(runner: Any, *, allow_partial: bool = False) -> DiagReport:
+    """只采集接口健康评估所需的 Windows 数据。Windows 使用单次批量查询。
+
+    ``allow_partial=True``（v0.13.25，仅三轴快照采集）：必填查询失败不再
+    整轮抛错丢弃，而是降级为**部分报告**——失败项记入 ``errors``（子原因
+    留痕）、对应数据为空，成功项照常发布。部分报告不得冒充完整快照：
+    消费方（``campus_network.evaluate`` / 观测门禁）据 ``errors`` 标记
+    partial 并拒绝 FULL 可信。默认 ``False`` 保持旧契约：必填失败抛错，
+    路由/身份复核等硬门路径 fail-closed 不变。
+    """
+    return _collect_health(runner, include_routes=True,
+                           allow_partial=allow_partial)
 
 
-def _collect_health(runner: Any, *, include_routes: bool) -> DiagReport:
+def _collect_health(runner: Any, *, include_routes: bool,
+                    allow_partial: bool = False) -> DiagReport:
     names = ("adapters", "cim_adapters", "ip_addresses", "dns_servers")
     required = ("adapters", "ip_addresses", "dns_servers")
     if include_routes:
@@ -1077,12 +1088,23 @@ def _collect_health(runner: Any, *, include_routes: bool) -> DiagReport:
         with ThreadPoolExecutor(max_workers=3) as pool:
             replies = dict(zip(names, pool.map(query, names)))
 
+    errors: List[Dict[str, str]] = []
+    for name in names:
+        rc, output, error = replies.get(name, (1, "", "无结果"))
+        if rc == 0:
+            continue
+        reason = "查询超时" if str(error).startswith("TimeoutExpired:") \
+            else (str(error).strip()[:200] or f"退出码 {rc}")
+        errors.append({"command": name, "error": reason})
     for name in required:
         rc, output, error = replies[name]
         if rc != 0 and (name == "default_routes" or not output.strip()):
             # 空结果可能合法，但失败的路由查询不能当成完整快照。
-            reason = "查询超时" if error.startswith("TimeoutExpired:") else f"退出码 {rc}"
-            raise RuntimeError(f"网络采集查询失败：{name}（{reason}）")
+            if not allow_partial:
+                reason = "查询超时" if error.startswith("TimeoutExpired:") else f"退出码 {rc}"
+                raise RuntimeError(f"网络采集查询失败：{name}（{reason}）")
+            # allow_partial：失败项已记入 errors，对应数据按空处理，
+            # 其余成功项仍发布（部分快照，见 collect_health 说明）。
 
     return DiagReport(
         generated_at=datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
@@ -1092,7 +1114,9 @@ def _collect_health(runner: Any, *, include_routes: bool) -> DiagReport:
         default_routes=parse_default_routes(replies["default_routes"][1]) if include_routes else [],
         egress=({"public_ipv4": parse_egress(replies["egress_v4"], EGRESS_TARGETS[0][1])}
                 if include_routes else {}),
-        commands_executed=list(names),
+        errors=errors,
+        commands_executed=[name for name in names
+                           if replies.get(name, (1, "", ""))[0] == 0],
     )
 
 
@@ -1347,27 +1371,44 @@ class PowerShellRunner:
         return self._execute(script)
 
     def health_batch(self, names, required):
-        """One PowerShell startup and module load for a fresh, read-only snapshot."""
-        parts = ["$ErrorActionPreference='Stop'", "$snapshot=@{}"]
+        """One PowerShell startup and module load for a fresh, read-only snapshot.
+
+        v0.13.25 预算统一：``self.timeout`` 是**整批总预算**，不再是
+        「首试超时 + 双倍重试」（旧实现 timeout=10 时最长 30s，是假死后
+        采集 26.4s、快照必过期的主因之一）。首试占预算 62.5%，超时后
+        仅以剩余预算重试一次，总耗时恒 ≤ 预算。单项查询失败不再 throw
+        拖垮整批：记入 ``__errors`` 并回空集，必填失败由
+        ``_collect_health`` 决定抛错（默认）或降级部分报告。
+        """
+        parts = ["$ErrorActionPreference='Stop'", "$snapshot=@{}",
+                 "$errors=@{}"]
         for name in names:
             if name == "cim_adapters":
                 continue  # MSFT_NetAdapter already supplies the PnP device id.
             query = _HEALTH_QUERIES.get(name, COMMANDS[name].rsplit("| ConvertTo-Json", 1)[0])
             assert_read_only(query)
             self.commands.append((name, query))
-            failure = "throw" if name in required else "$snapshot.%s=@()" % name
-            parts.append("try { $snapshot.%s=@(%s) } catch { %s }" % (name, query, failure))
+            parts.append(
+                "try { $snapshot.%s=@(%s) } catch { $snapshot.%s=@(); "
+                "$errors.%s=[string]$_.Exception.Message }"
+                % (name, query, name, name))
+        parts.append("$snapshot.__errors=$errors")
         parts.append("$snapshot | ConvertTo-Json -Depth 6 -Compress")
-        rc, output, error = self._execute("; ".join(parts))
-        if rc and error.startswith("TimeoutExpired:"):
-            # 慢机 PowerShell 冷启动可超过 10 秒预算：同脚本以双倍超时
-            # 重试一次，避免整轮采集失败进入降级（v0.13.18）。
-            original = self.timeout
-            try:
-                self.timeout = original * 2
-                rc, output, error = self._execute("; ".join(parts))
-            finally:
-                self.timeout = original
+        script = "; ".join(parts)
+        budget = float(self.timeout)
+        first = budget if budget <= 4.0 else max(3.0, budget * 0.625)
+        original = self.timeout
+        try:
+            self.timeout = first
+            rc, output, error = self._execute(script)
+            remaining = budget - first
+            if rc and error.startswith("TimeoutExpired:") and remaining >= 1.5:
+                # 冷启动超时后进程/模块已热，以剩余预算重试一次；
+                # 首试+重试恒 ≤ 总预算，不再翻倍。
+                self.timeout = remaining
+                rc, output, error = self._execute(script)
+        finally:
+            self.timeout = original
         if rc:
             reason = "查询超时" if error.startswith("TimeoutExpired:") else f"退出码 {rc}"
             raise RuntimeError(f"网络采集查询失败：批量查询（{reason}）")
@@ -1375,19 +1416,37 @@ class PowerShellRunner:
             values = json.loads(output)
         except ValueError as exc:
             raise RuntimeError("网络采集查询失败：批量结果无法解析") from exc
-        if isinstance(values, dict):
-            values["cim_adapters"] = values.get("adapters")
+        if not isinstance(values, dict):
+            raise RuntimeError("网络采集查询失败：批量结果不完整")
+        query_errors = values.pop("__errors", {}) or {}
+        if not isinstance(query_errors, dict):
+            query_errors = {}
+        values["cim_adapters"] = values.get("adapters")
+        if "adapters" in query_errors:
+            query_errors.setdefault("cim_adapters", query_errors["adapters"])
+        replies = {}
         for name in names:
-            if (not isinstance(values, dict) or not isinstance(values.get(name), list)
-                    or not all(isinstance(row, dict) for row in values[name])):
+            rows = values.get(name)
+            if name in query_errors:
+                replies[name] = (1, "[]", str(query_errors[name])[:300])
+                continue
+            if (not isinstance(rows, list)
+                    or not all(isinstance(row, dict) for row in rows)):
                 raise RuntimeError(f"网络采集查询失败：{name}（结果不完整）")
-        for row in values["adapters"]:
+            replies[name] = (0, json.dumps(rows), "")
+        for row in values.get("adapters") or []:
+            if not isinstance(row, dict):
+                continue
             addresses = row.get("NetworkAddresses") or []
             row.update(MacAddress=addresses[0] if addresses else "",
                        MediaType={71: "802.11", 6: "802.3"}.get(row.get("InterfaceType"), ""),
                        Status={1: "Up", 2: "Disconnected"}.get(row.get("InterfaceOperationalStatus"), "Unknown"),
                        LinkSpeed=row.get("TransmitLinkSpeed"), PNPDeviceID=row.get("PnPDeviceID"))
-        return {name: (0, json.dumps(values[name]), "") for name in names}
+        # adapters 行在上面补了字段，重新序列化保证 replies 带全字段。
+        if replies.get("adapters", (1,))[0] == 0:
+            replies["adapters"] = (0, json.dumps(values["adapters"]), "")
+            replies["cim_adapters"] = replies["adapters"]
+        return replies
 
     def remote_batch(self, with_readiness: bool = False):
         """远控探测单次 PowerShell 批量（v0.13.17）。

@@ -40,7 +40,7 @@ __all__ = [
     "InterfaceHealth", "SystemHealth", "Recommendation",
     "NetworkHealthSnapshot", "NetworkObserver", "InterfaceHealthChecker",
     "WindowsProbeEngine", "bind_source_address", "resolve_roles",
-    "recommend_path", "evaluate", "format_snapshot",
+    "recommend_path", "evaluate", "format_snapshot", "proxy_tun_signature",
 ]
 
 CONTRACT_VERSION = "v03-p1-health-1"
@@ -214,6 +214,15 @@ class NetworkHealthSnapshot:
     system: Optional[SystemHealth] = None
     recommendation: Optional[Recommendation] = None
     wifi_only: bool = False
+    #: v0.13.25：必填采集失败降级的**部分快照**。partial 恒不可信
+    #: （观测门禁拒绝 FULL、不得成为 LKG），仅保留身份/签名新鲜度与
+    #: 子原因，避免整轮丢弃导致发布周期拉长、快照必过期。
+    partial: bool = False
+    partial_reasons: Tuple[str, ...] = ()
+    #: v0.13.25：采集时刻的代理/TUN 签名（虚拟适配器 + 出口 + 默认路由
+    #: 接口集合；托盘再并入系统代理开关/端点）。第一档 DEGRADED 凭 LKG
+    #: 放行时要求实时签名与 LKG 零变化；只读比较，禁止旧值回写。
+    proxy_signature: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -226,6 +235,9 @@ class NetworkHealthSnapshot:
             "system": self.system.to_dict() if self.system else None,
             "recommendation": (self.recommendation.to_dict()
                                if self.recommendation else None),
+            "partial": self.partial,
+            "partial_reasons": list(self.partial_reasons),
+            "proxy_signature": list(self.proxy_signature),
         }
 
 
@@ -617,6 +629,26 @@ def recommend_path(ethernet: Optional[InterfaceHealth],
         False, warnings)
 
 
+def proxy_tun_signature(report: Any) -> Tuple[str, ...]:
+    """报告时刻的代理/TUN 结构签名（纯函数，只读）。
+
+    由虚拟（TUN/代理）适配器集合、系统出口接口、默认路由接口集合组成。
+    任一变化（开关 TUN、代理接管/释放、出口漂移）签名即变。第一档
+    DEGRADED 凭 LKG 放行前把实时报告签名与 LKG 签名逐项比较，零变化
+    才放行；签名只用于比较，**禁止**把 LKG 的旧值写回系统/配置。
+    """
+    virtual = sorted(
+        "tun:%s:%s" % (getattr(a, "if_index", None), getattr(a, "name", ""))
+        for a in getattr(report, "adapters", []) or []
+        if getattr(a, "virtual", None) is True)
+    egress = (getattr(report, "egress", {}) or {}).get("public_ipv4") or {}
+    routes = sorted({
+        "route:%s" % row.get("if_index")
+        for row in getattr(report, "default_routes", []) or []
+        if isinstance(row, dict) and row.get("if_index") is not None})
+    return tuple(virtual + ["egress:%s" % egress.get("if_index")] + routes)
+
+
 def evaluate(report: Any, engine: Any = None, *,
              system_probe: Optional[Callable[[], Tuple[bool, str]]] = None,
              roles: Optional[Dict[str, Optional[Any]]] = None,
@@ -647,18 +679,40 @@ def evaluate(report: Any, engine: Any = None, *,
     if lookup is None and engine is not None and hasattr(engine, "route_lookup"):
         lookup = engine.route_lookup
 
-    checker = InterfaceHealthChecker(engine, remote_targets=remote_targets,
-                                     gateway_ports=gateway_ports, portal_probe=portal_probe,
-                                     parallel_probes=parallel_probes)
+    # v0.13.25 探针超时收紧：checker 此前忽略 engine.timeout 恒用 3s，
+    # 托盘传的 2s 从未生效。统一取 engine 超时并封顶 2s——假死时每条
+    # 探针都跑满超时，封顶直接决定采集墙钟。
+    probe_timeout = getattr(engine, "timeout", None)
+    try:
+        probe_timeout = float(probe_timeout)
+    except (TypeError, ValueError):
+        probe_timeout = _DEFAULT_TIMEOUT
+    checker = InterfaceHealthChecker(
+        engine, remote_targets=remote_targets, gateway_ports=gateway_ports,
+        portal_probe=portal_probe, parallel_probes=parallel_probes,
+        timeout=max(0.2, min(2.0, probe_timeout)))
 
-    ethernet = None
+    # v0.13.25 两轴并行：以太网/Wi-Fi 探测互不依赖，此前串行使假死时
+    # 两轴超时叠加（采集 5.2s→26.4s 的组成部分）。并行后墙钟≈较慢一轴。
+    axis_jobs = []
     if roles.get("ethernet") is not None:
-        ethernet = checker.check(HealthAxis.ETHERNET_HEALTH,
-                                 roles["ethernet"], report, lookup)
-    wifi = None
+        axis_jobs.append(("ethernet", HealthAxis.ETHERNET_HEALTH,
+                          roles["ethernet"]))
     if roles.get("wifi") is not None:
-        wifi = checker.check(HealthAxis.WIFI_HEALTH, roles["wifi"], report,
-                             lookup)
+        axis_jobs.append(("wifi", HealthAxis.WIFI_HEALTH, roles["wifi"]))
+    axis_results: Dict[str, Any] = {}
+    if len(axis_jobs) > 1:
+        with ThreadPoolExecutor(max_workers=len(axis_jobs)) as pool:
+            futures = {key: pool.submit(checker.check, axis, adapter,
+                                        report, lookup)
+                       for key, axis, adapter in axis_jobs}
+            for key, future in futures.items():
+                axis_results[key] = future.result()
+    else:
+        for key, axis, adapter in axis_jobs:
+            axis_results[key] = checker.check(axis, adapter, report, lookup)
+    ethernet = axis_results.get("ethernet")
+    wifi = axis_results.get("wifi")
 
     system = SystemHealth(axis=HealthAxis.SYSTEM_HEALTH, online=None)
     if system_probe is not None:
@@ -685,12 +739,20 @@ def evaluate(report: Any, engine: Any = None, *,
                  and not any(item.get("command") == "adapters"
                              for item in getattr(report, "errors", ()))
                  and not any(a.category == "physical-ethernet" for a in report.adapters))
+    partial_reasons = tuple(
+        "%s：%s" % (item.get("command", "?"), item.get("error", ""))
+        for item in getattr(report, "errors", []) or []
+        if isinstance(item, dict)
+        and item.get("command") in ("adapters", "ip_addresses",
+                                    "dns_servers", "default_routes"))
     return NetworkHealthSnapshot(
         generated_at=datetime.now(timezone.utc).astimezone().isoformat(
             timespec="seconds"),
         host=getattr(report, "host", "") or "",
         ethernet=ethernet, wifi=wifi, system=system,
-        recommendation=recommendation, wifi_only=wifi_only)
+        recommendation=recommendation, wifi_only=wifi_only,
+        partial=bool(partial_reasons), partial_reasons=partial_reasons,
+        proxy_signature=proxy_tun_signature(report))
 
 
 def format_snapshot(snapshot: NetworkHealthSnapshot) -> str:

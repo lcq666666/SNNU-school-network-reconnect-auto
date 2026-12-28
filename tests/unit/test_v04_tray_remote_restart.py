@@ -120,15 +120,15 @@ def _start_verified_recovery(app, epoch=1):
 # --------------------------------------------------------------------------- #
 # 默认关闭（fail-closed）
 # --------------------------------------------------------------------------- #
-def test_v04_default_config_has_restart_disabled_and_300s_cooldown():
-    """配置默认：**关闭** + 冷却 300s（方案 §3.3）。"""
-    assert tray.DEFAULT_CONFIG["remote_restart_enabled"] is False
+def test_v04_default_config_has_restart_enabled_and_300s_cooldown():
+    """配置默认：**开启**（v0.13.25 用户批准）+ 冷却 300s。"""
+    assert tray.DEFAULT_CONFIG["remote_restart_enabled"] is True
     assert tray.DEFAULT_CONFIG["remote_restart_cooldown"] == 300
 
 
 def test_v04_restart_not_triggered_when_disabled(monkeypatch):
-    """默认关闭时：即使校验通过，也**不得**触碰任何 UU 进程。"""
-    app = _make_app(monkeypatch)          # remote_restart_enabled 默认 False
+    """显式关闭时：即使校验通过，也**不得**触碰任何 UU 进程。"""
+    app = _make_app(monkeypatch, remote_restart_enabled=False)
     ops = _attach_fake_restart(app, monkeypatch)
 
     app._probe_tick(0.0)
@@ -242,16 +242,18 @@ def test_v04_restart_keys_are_known_config_keys():
 
 
 def test_v04_read_restart_keys_defaults_and_clamps():
-    """非法值回退安全默认（关闭）；冷却限幅 60..3600s，防止配置把冷却压没。"""
+    """非法值回退默认（开启，v0.13.25）；冷却限幅 60..3600s。显式关闭被尊重。"""
     assert tray._read_remote_app_keys("{}") == {
-        "remote_restart_enabled": False, "remote_restart_cooldown": 300}
-    assert tray._read_remote_app_keys("not json")["remote_restart_enabled"] is False
+        "remote_restart_enabled": True, "remote_restart_cooldown": 300}
+    assert tray._read_remote_app_keys("not json")["remote_restart_enabled"] is True
+    assert tray._read_remote_app_keys(
+        '{"remote_restart_enabled": false}')["remote_restart_enabled"] is False
     assert tray._read_remote_app_keys('{"remote_restart_cooldown": 5}')[
         "remote_restart_cooldown"] == 60
     assert tray._read_remote_app_keys('{"remote_restart_cooldown": 99999}')[
         "remote_restart_cooldown"] == 3600
     assert tray._read_remote_app_keys('{"remote_restart_enabled": "yes"}')[
-        "remote_restart_enabled"] is False
+        "remote_restart_enabled"] is True
 
 
 def test_v04_toggle_restart_flag_persists(monkeypatch):

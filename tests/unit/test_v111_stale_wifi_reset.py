@@ -312,7 +312,11 @@ def test_active_wifi_reset_requires_two_bound_failure_rounds_and_exact_identity(
         disconnect=disconnect)
 
     if not expected:
-        assert result is None
+        # v0.13.25：门控挡回带子原因返回（不再 None 无原因），仍零副作用
+        assert result is not None
+        assert result.error in ("E_POST_GUARD_BLOCKED",
+                                "E_COLLECT_NOT_READY")
+        assert result.detail
         assert not repairs
         assert not any(call["url"].endswith("/logoff") for call in session.calls)
         return

@@ -184,6 +184,10 @@ class RecoveryPolicy:
     degraded_disconnect_enabled: bool = True
     degraded_disconnect_rounds: int = 2
     degraded_disconnect_backoff: float = 900.0
+    # v0.13.25：guard 有界等待后采集仍未就绪（快照过期/采集在途超时）
+    # 不是门控挡回惩罚：短退避后重试第一档，不计 _degraded_blocked、
+    # 不停放、不升级第二档。采集链路自愈后下一轮即可执行。
+    collect_not_ready_delay: float = 15.0
 
 
 class RecoveryController:
@@ -519,6 +523,13 @@ class RecoveryController:
         self._degraded_parked_rounds = 0
 
     @staticmethod
+    def _is_collect_not_ready(result):
+        """采集未就绪（v0.13.25）：POST 未发出且原因是采集链路未刷新。"""
+        return (isinstance(result, RepairResult)
+                and result.no_login_sent
+                and str(result.error_code or "") == "E_COLLECT_NOT_READY")
+
+    @staticmethod
     def _is_guard_blocked(result):
         """POST 未发出被门控挡回（快照不可信/guard 子原因等）。"""
         return (isinstance(result, RepairResult)
@@ -582,6 +593,15 @@ class RecoveryController:
         ok = outcome.network_ok is True
         if ok:
             self._reset_degraded_escalation()
+        if self._is_collect_not_ready(renewed) and not ok:
+            # 采集未就绪：短退避重试第一档，不计挡回惩罚/不停放/
+            # 不升级第二档（子原因已在 detail 留痕）。
+            self._degraded_escalated = False
+            self._degraded_post_rounds = 0
+            delay = float(self.policy.collect_not_ready_delay)
+            self.log("Portal 假在线第一档采集未就绪（%s），%g 秒后重试，"
+                     "不计挡回惩罚" % (outcome.detail, delay))
+            return outcome, ok, outcome.detail, delay
         if (renewed is None or self._is_guard_blocked(renewed)) and not ok:
             # First tier never actually ran (safety checks / snapshot
             # untrusted / guard blocked the POST before it was sent):
@@ -629,6 +649,12 @@ class RecoveryController:
         else:
             self.log("Portal 假在线第二档结果：断开重登未执行"
                      "（安全核验未通过、冷却中或未找到断开入口）")
+        if self._is_collect_not_ready(renewed):
+            # 采集未就绪：不消耗第二档机会、不计惩罚，短退避重试。
+            delay = float(self.policy.collect_not_ready_delay)
+            self.log("Portal 假在线第二档采集未就绪（%s），%g 秒后重试，"
+                     "不计挡回惩罚" % (outcome.detail, delay))
+            return outcome, False, outcome.detail, delay
         if self._is_guard_blocked(renewed):
             # 断开/重登 POST 未发出：不消耗唯一一次第二档机会，
             # 分级退避后自动重试，失败报警留日志。
@@ -736,6 +762,12 @@ class RecoveryController:
                                      "（不升级第二档断开）")
                             outcome, ok, detail, delay = \
                                 self._escalate_degraded(outcome, delay)
+                    elif self._is_collect_not_ready(outcome):
+                        self._degraded_escalated = False
+                        self._degraded_post_rounds = 0
+                        delay = float(self.policy.collect_not_ready_delay)
+                        self.log("Portal 假在线采集未就绪（%s），%g 秒后"
+                                 "重试，不计挡回惩罚" % (detail, delay))
                     elif self._is_guard_blocked(outcome):
                         self._degraded_escalated = False
                         self._degraded_post_rounds = 0

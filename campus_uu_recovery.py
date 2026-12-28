@@ -133,7 +133,7 @@ def decide(had_outage: bool, was_running_before_outage: bool,
        —— 不替用户把已关闭的 UU 拉起来（V0.4/V0.5 既有规则）；
     3. ``verified_recovery``：恢复已通过接口受限验证（直连验证通过）。
        未验证不重启（进程在 ≠ 在线，见模块 docstring）；
-    4. ``remote_restart_enabled``：开关已开。默认关闭不重启（V0.5 安全档）；
+    4. ``remote_restart_enabled``：开关已开。v0.13.25 起默认开启（用户批准），显式关闭不重启；
     5. ``cooldown_ok``：不在冷却期内。冷却期内不重启（防 kill/start 抖动）；
     6. ``epoch_already_restarted``：本网络世代尚未重启过。同 epoch 已重启过
        不重复（世代去重，与 ``RecoveryRestartLedger`` 语义一致）。

@@ -256,12 +256,11 @@ def test_snapshot_source_adaptive_gap_after_slow_collect():
         spawn=lambda fn: fn())
     assert source.request(clock.now) is True
     assert calls == [1000.0]
-    # 采集在 1025 完成，慢采集 gap = min(30, 25) = 25 秒
+    # v0.13.25 间隔封顶：耗时 25 + gap ≤ max_age 30 ⇒ gap ≤ 5 秒
+    # （旧 gap=25 使发布周期 50s，快照必过期自锁）。
+    clock.now = 1029.0
+    assert source.request(clock.now) is False
     clock.now = 1030.0
-    assert source.request(clock.now) is False
-    clock.now = 1049.0
-    assert source.request(clock.now) is False
-    clock.now = 1050.0
     assert source.request(clock.now) is True
 
 
