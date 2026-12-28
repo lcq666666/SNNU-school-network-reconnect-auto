@@ -1112,9 +1112,12 @@ def collect(runner: Any, *, target_ssid: str = DEFAULT_TARGET_SSID,
                  "advanced_properties", "power_management", "remote_processes",
                  "sleep_states", "winlogon", "run_entries")
 
-    def _fetch(name: str):
+    def _fetch(name: str, pids: Optional[Sequence[int]] = None):
+        script = COMMANDS[name]
+        if pids:
+            script = script.replace("{pids}", ",".join(str(p) for p in pids))
         try:
-            rc, out, err = runner.run(name, COMMANDS[name])
+            rc, out, err = runner.run(name, script)
             return name, (int(rc), str(out), str(err)), None
         except Exception as exc:
             return name, None, exc
@@ -1133,12 +1136,14 @@ def collect(runner: Any, *, target_ssid: str = DEFAULT_TARGET_SSID,
         if pids:
             script = script.replace("{pids}", ",".join(str(p) for p in pids))
         executed.append(name)
-        if not pids and name in _fetched:
-            reply, exc = _fetched.pop(name)
+        fetched_key = (name, tuple(pids)) if pids else name
+        if fetched_key in _fetched:
+            reply, exc = _fetched.pop(fetched_key)
             if exc is not None:
                 errors.append({"command": name,
                                "error": "%s: %s" % (type(exc).__name__, exc)})
-                _cache[name] = None
+                if not pids:
+                    _cache[name] = None
                 return None
             rc, out, err = reply
         else:
@@ -1194,6 +1199,17 @@ def collect(runner: Any, *, target_ssid: str = DEFAULT_TARGET_SSID,
     udp_ports: List[Dict[str, Any]] = []
     pids = [p["pid"] for p in processes if p["pid"]]
     if pids:
+        # R07：TCP/UDP 依赖同一组 PID、彼此独立，并行执行省一轮
+        # PowerShell 墙钟（慢机各 25 秒超时串行可达 50 秒）；结果仍按
+        # tcp→udp 顺序回放，executed/errors 顺序不变。
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                for name, reply, exc in pool.map(
+                        lambda item: _fetch(item, pids),
+                        ("remote_tcp", "remote_udp")):
+                    _fetched[(name, tuple(pids))] = (reply, exc)
+        except Exception:
+            pass
         tcp_raw = _call("remote_tcp", pids=pids)
         if tcp_raw and tcp_raw[1].strip():
             ports = parse_tcp_ports(tcp_raw[1])
@@ -1201,10 +1217,17 @@ def collect(runner: Any, *, target_ssid: str = DEFAULT_TARGET_SSID,
         if udp_raw and udp_raw[1].strip():
             udp_ports = parse_udp_ports(udp_raw[1])
 
+    # R01：远控采集失败必须随 remote_control 一起传播，消费方据此
+    # 判 UNKNOWN/敏感；只记在 report.errors 里会被空集判为空闲。
+    remote_errors = ["%s 失败（%s）" % (item["command"], item["error"])
+                     for item in errors
+                     if item.get("command") in (
+                         "remote_processes", "remote_tcp", "remote_udp")]
     remote_control = {
         "clients": processes,
         "ports": ports,
         "udp_endpoints": udp_ports,
+        "error": "；".join(remote_errors),
         "sleep_states": parse_powercfg(_out("sleep_states")),
         "auto_logon": parse_winlogon(_out("winlogon")),
         "run_entries": parse_run_entries(_out("run_entries")),
@@ -1434,19 +1457,30 @@ class PowerShellRunner:
         if not isinstance(values, dict):
             return {name: (1, "", "批量结果不完整") for name in names}
         errors = values.get("__errors") or {}
+        if not isinstance(errors, dict):
+            return {name: (1, "", "批量结果不完整") for name in names}
         replies = {}
         for name in names:
             value = values.get(name)
+            invalid = False
             if name in ("sleep_states", "power_plan"):
                 text = value if isinstance(value, str) else ""
+                invalid = name in values and not isinstance(value, str)
             else:
                 rows = value if isinstance(value, list) else (
                     [value] if isinstance(value, dict) else [])
+                # R01：字段在但类型不对（字符串/数字/行非对象）同样是
+                # 采集异常，不得吞成空集判为空闲。
+                invalid = name in values and (
+                    not isinstance(value, (list, dict))
+                    or not all(isinstance(row, dict) for row in rows))
                 text = json.dumps(rows)
             err = str(errors.get(name) or "")
             if not err and name not in values:
                 # 缺字段不得判为空闲（远控安全 fail-closed）。
                 err = "批量结果缺字段"
+            elif not err and invalid:
+                err = "批量结果字段结构无效"
             replies[name] = (1 if err else 0, text, err)
         return replies
 

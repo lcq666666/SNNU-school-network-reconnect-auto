@@ -5,6 +5,10 @@ from pathlib import Path
 import time
 
 
+class UuClientAbsent(ValueError):
+    """进程表完整但 UU 客户端确切不在运行（不是采集失败）。"""
+
+
 @dataclass(frozen=True)
 class Sample:
     identity: tuple
@@ -38,6 +42,11 @@ def capture():
     from campus_uu_watch import evidence
     info = {}
     pids, client, service, other, udp = evidence(details=info)
+    if not pids:
+        # R08：evidence() 已校验进程表/连接表完整，客户端缺席是
+        # 确切的“未连接”，不是 UNKNOWN；旧实现与采集失败混同，
+        # UU 已安装但未运行时状态永久待确认、恢复链永不启动。
+        raise UuClientAbsent("UU client process absent")
     if len(pids) != 1 or len(info["servers"]) != 1 or not info["tcp"]:
         raise ValueError("incomplete UU sample: pids=%d servers=%d tcp=%s" % (len(pids), len(info["servers"]), bool(info["tcp"])))
     pid, server = next(iter(pids)), next(iter(info["servers"]))
@@ -124,6 +133,11 @@ class SessionMonitor:
             result = self.observe(sample)
             note = (f"{self.detail}（客户端={sample.client} 服务443={sample.service} "
                     f"其他={sample.other} UDP={sample.udp} 关闭等待={len(sample.closing)}）")
+        except UuClientAbsent:
+            self.reset()
+            self.detail = "UU 客户端未运行"
+            note = self.detail
+            result = False
         except Exception as exc:
             self.reset()
             self.detail = "采集不完整，保留进程"

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "snnu-campus-reconnect"
 #: 与 campus_core.__version__ 保持一致（由 tests/unit/test_f22_build.py 校验）。
-version = "0.13.23"
+version = "0.13.24"
 description = "陕西师范大学校园网自动重连助手（CLI + 托盘），Windows 10/11 x64"
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
@@ -60,7 +60,8 @@ py-modules = ["campus_reconnect", "campus_core", "campus_windows",
               "campus_wifi_bringup", "campus_uu_recovery", "campus_update",
               "campus_windows_guard", "campus_qt_controller", "campus_qt_priority",
               "campus_qt_settings", "campus_qt_theme", "campus_qt_ui",
-              "campus_ui_prefs", "campus_ui_state", "campus_saved_wifi"]
+              "campus_ui_prefs", "campus_ui_state", "campus_saved_wifi",
+              "campus_backup_network"]
 
 # 说明：静态检查配置以仓库根 `ruff.toml` 为准，测试配置以 `pytest.ini` 为准
 # （避免同一份配置存在两个来源而产生分叉，F22）。

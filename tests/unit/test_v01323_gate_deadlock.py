@@ -60,24 +60,25 @@ def make_controller(tmp_path, *, recheck_result):
 
 
 def test_blocked_tier1_retries_soon_then_parks_with_alarm(tmp_path):
+    # v0.13.24: graded 60/180/300 backoff, then parked alarm with
+    # *bounded* automatic retry (snapshot recovery must not need
+    # remote/manual intervention), still never unlocking tier two.
     controller, calls, logs, now = make_controller(
         tmp_path, recheck_result=None)
     for _ in range(8):
         controller._repair(now[0])
         now[0] += 1000
-    # A gate-blocked tier one never unlocks the disconnect tier.
     assert calls["disconnect"] == 0
-    assert controller._degraded_parked is True
     assert any("报警并停放观察" in line for line in logs)
     assert any("停放观察中" in line for line in logs)
-    # Escalation attempts stop once parked (no backoff loop).
-    assert calls["recheck"] == 2
+    assert any("停放期满，自动重试第一档" in line for line in logs)
+    assert calls["recheck"] >= 5
 
 
 def test_parked_clears_when_network_recovers(tmp_path):
     controller, calls, logs, now = make_controller(
         tmp_path, recheck_result=None)
-    for _ in range(4):
+    for _ in range(5):
         controller._repair(now[0])
         now[0] += 1000
     assert controller._degraded_parked is True

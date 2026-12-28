@@ -52,5 +52,5 @@ def test_uu_capture_reason_codes(monkeypatch):
         return set(), 0, 0, 0, 0
 
     monkeypatch.setattr("campus_uu_watch.evidence", fake_evidence)
-    with pytest.raises(ValueError, match="incomplete UU sample"):
+    with pytest.raises(ValueError, match="UU client process absent"):
         uu.capture()

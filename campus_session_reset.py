@@ -14,6 +14,25 @@ from campus_install import atomic_json
 
 _LOCK = threading.Lock()
 RESET_INTERVAL = 6 * 3600
+#: POST 未发出（guard 挡回/取消/无断开入口）时的分级短退避（秒）：
+#: 第一档无注销重认证是低风险动作，未发出绝不能吃满 6 小时冷却
+#: （2026-12-28 12:04），但也不能零间隔重试刷 Portal。
+NOT_SENT_BACKOFF = (60.0, 180.0, 300.0, 900.0)
+
+
+def _post_not_sent(result):
+    """relagin 结果是否**证明**登录 POST 未发出。"""
+    if result is None:
+        return False
+    if getattr(result, "error", None) == "E_POST_GUARD_BLOCKED":
+        return True
+    repair = getattr(result, "repair", None)
+    for item in (result, repair):
+        if item is None:
+            continue
+        if str(getattr(item, "error_code", "") or "") == "E_POST_GUARD_BLOCKED":
+            return bool(getattr(item, "no_login_sent", True))
+    return False
 
 
 def is_confirmed_degraded_auth(result):
@@ -133,21 +152,52 @@ def find_disconnect_target(body, base, identity_hints=()):
                   " ".join(str(v) for v in data.values())).casefold())
         if entry[:3] not in [item[:3] for item in valid]:
             valid.append(entry)
-    if len(valid) == 1:
-        return valid[0][:3]
-    if len(valid) > 1:
+    hints = [str(h).casefold() for h in identity_hints if h]
+    if not hints:
+        # 无身份提示时保持旧语义（生产调用方始终传本机 IP/MAC）：
+        # 单一入口可用，多个入口无法绑定则拒绝。
+        return valid[0][:3] if len(valid) == 1 else None
+    # R02：身份绑定必须精确匹配，不能子串匹配——10.0.0.2 是
+    # 10.0.0.20 的子串，子串命中会把他人入口误认成本机。入口显式
+    # 携带异机 IP/MAC 时即使只有一个也拒绝；无标识的通用入口
+    # （状态页本机会话注销）仍可用。Portal 主机地址不算设备标识。
+    from urllib.parse import unquote
+    hint_ips = {h for h in hints
+                if re.fullmatch(r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}", h)}
+    hint_macs = {re.sub(r"[^0-9a-f]", "", h) for h in hints
+                 if h not in hint_ips
+                 and len(re.sub(r"[^0-9a-f]", "", h)) == 12
+                 and re.fullmatch(r"[0-9a-f:.\-]+", h)}
+    eligible = []
+    matched = []
+    for item in valid:
+        text = unquote(item[3])
+        ips = set(re.findall(
+            r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])", text))
+        ips.discard("202.117.144.205")
+        macs = {re.sub(r"[:.\-]", "", found)
+                for found in re.findall(
+                    r"(?<![0-9a-f])(?:(?:[0-9a-f]{2}[:.\-]){5}[0-9a-f]{2}"
+                    r"|(?:[0-9a-f]{4}\.){2}[0-9a-f]{4})(?![0-9a-f])", text)}
+        plain_macs = set(re.findall(
+            r"(?<![0-9a-f])[0-9a-f]{12}(?![0-9a-f])", text))
+        if (ips - hint_ips) or (macs - hint_macs):
+            continue
+        eligible.append(item)
+        if (ips & hint_ips) or (macs & hint_macs) \
+                or (plain_macs & hint_macs):
+            matched.append(item)
+    if len(eligible) == 1:
+        return eligible[0][:3]
+    if len(matched) == 1:
         # 多个断开入口（可能逐设备）：只选唯一带本机 IP/MAC 标识的，
         # 无法唯一绑定已核验的本机会话时拒绝，绝不猜第一个误踢他人。
-        hints = [str(h).casefold() for h in identity_hints if h]
-        matched = [item for item in valid
-                   if hints and any(h in item[3] for h in hints)]
-        if len(matched) == 1:
-            return matched[0][:3]
+        return matched[0][:3]
     return None
 
 
-def _read(session, url):
-    response = session.get(url, timeout=(3, 6), allow_redirects=False)
+def _read(session, url, timeout=(3, 6)):
+    response = session.get(url, timeout=timeout, allow_redirects=False)
     try:
         from campus_reconnect import decode_body
         return decode_body(response) if response.status_code == 200 else None
@@ -253,7 +303,7 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
                            relogin, enabled=False, cancelled=lambda: False,
                            clock=time.time, log=lambda message: None, expected_port=None,
                            operator=None, reset_interval=RESET_INTERVAL,
-                           disconnect_first=False):
+                           disconnect_first=False, preflight=None):
     """Return the relogin result, or None when renewal cannot be safely attempted.
 
     The caller owns the single recovery worker. A second thread is refused here.
@@ -273,18 +323,54 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
         except (TypeError, ValueError):
             interval = float(RESET_INTERVAL)
         now = clock()
+        previous = {}
         if journal.exists():
             try:
-                last = json.loads(journal.read_text(encoding="utf-8"))["last_attempt"]
+                previous = json.loads(journal.read_text(encoding="utf-8"))
+                last = previous["last_attempt"]
                 if type(last) not in (int, float) or not math.isfinite(last):
                     return None
-            except (OSError, ValueError, KeyError, TypeError):
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 log("无线会话恢复记录无法读取，保留现有会话")
                 return None
-            if now - last < interval:
+            if previous.get("stage") == "not_sent":
+                # POST 未发出只吃分级短退避，不吃满 reset_interval。
+                retry_at = previous.get("next_retry_at")
+                if type(retry_at) in (int, float) and math.isfinite(retry_at):
+                    remaining = retry_at - now
+                else:
+                    remaining = interval - (now - last)
+                if remaining > 0:
+                    log("无线旧会话重建短退避中（POST 未发出，第 %s 次），"
+                        "还需 %d 秒" % (previous.get("blocked_count", "?"),
+                                        int(remaining)))
+                    return None
+            elif now - last < interval:
                 remaining = int(max(0, interval - (now - last)))
                 log("无线旧会话重建处于冷却（%d 秒），还需 %d 秒" % (int(interval), remaining))
                 return None
+
+        def mark_not_sent(reason):
+            """回滚 journal：未发出只记分级短退避，保留报警日志。
+
+            ``last_attempt`` 同步回拨，使旧版本读者按原冷却公式
+            得到的也是短退避而非 6 小时。
+            """
+            count = previous.get("blocked_count") \
+                if previous.get("stage") == "not_sent" else 0
+            count = (count if type(count) is int and count >= 0 else 0) + 1
+            backoff = NOT_SENT_BACKOFF[min(count - 1,
+                                           len(NOT_SENT_BACKOFF) - 1)]
+            if interval > 0:
+                backoff = min(backoff, interval)
+            atomic_json(journal, {
+                "last_attempt": now - interval + backoff,
+                "stage": "not_sent", "if_index": wifi.if_index,
+                "blocked_count": count, "blocked_at": now,
+                "next_retry_at": now + backoff, "reason": str(reason)})
+            log("无线会话恢复：POST 未发出（%s），不消耗 %d 秒冷却，"
+                "分级短退避 %d 秒后可重试（第 %d 次）"
+                % (reason, int(interval), int(backoff), count))
         adapter = session.get_adapter("http://202.117.144.205/")
         transport = getattr(adapter, "transport", None)
         if (session.trust_env or getattr(session, "proxies", {})
@@ -309,14 +395,33 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
             return None
         if cancelled():
             return None
-        from campus_recovery_deadline import operation_timeout
-        operation_timeout(1, reserve=15)
+        if preflight is not None:
+            try:
+                preflight_ok = bool(preflight())
+            except Exception as exc:  # noqa: BLE001
+                log("无线会话恢复：POST 前安全复核异常（%s），未发出" % type(exc).__name__)
+                return None
+            if not preflight_ok:
+                log("无线会话恢复：POST 前安全复核未通过，未发出，不消耗冷却")
+                return None
+        from campus_recovery_deadline import operation_timeout, seconds_left
+        operation_timeout(1, reserve=25 if disconnect_first else 15)
+        if disconnect_first and not _identity_matches(
+                session, base, wifi, mac, account, log, operator):
+            log("无线会话第二档：断开前身份复核未通过，保留现有会话")
+            return None
+        if cancelled():
+            return None
+        operation_timeout(1, reserve=20 if disconnect_first else 15)
         record = {"last_attempt": now, "stage": "reserved", "if_index": wifi.if_index}
         atomic_json(journal, record)
+        disconnect_sent = False
         if disconnect_first:
             if cancelled():
+                mark_not_sent("第二档断开前取消")
                 return None
-            body = _read(session, base + "/snnuportal/userstatus.jsp")
+            body = _read(session, base + "/snnuportal/userstatus.jsp",
+                         timeout=(3, operation_timeout(6, reserve=15)))
             mac_plain = re.sub(r"[^0-9a-f]", "", str(mac).lower())
             mac_colon = ":".join(mac_plain[i:i + 2]
                                  for i in range(0, len(mac_plain), 2))
@@ -326,15 +431,23 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
             if target is None:
                 log("无线会话第二档：状态页未找到可信的断开入口，"
                     "不猜测端点，保留现有会话并需人工处理")
+                mark_not_sent("未找到可信断开入口")
                 return None
             method, url, data = target
+            # 入口已确认、即将真正断开时才写冷却预留：此前中止
+            # （无入口/身份变化/时间不足）不消耗断开冷却。
+            atomic_json(journal, record)
             log("无线公网未恢复，身份复核通过，第二档先断开假死会话再重新登录")
+            disconnect_sent = True
             try:
+                # 断开请求本身不得吃掉重登预留（R06）。
+                disconnect_timeout = (3, operation_timeout(8, reserve=12))
                 if method == "post":
-                    response = session.post(url, data=data, timeout=(3, 8),
+                    response = session.post(url, data=data,
+                                            timeout=disconnect_timeout,
                                             allow_redirects=False)
                 else:
-                    response = session.get(url, timeout=(3, 8),
+                    response = session.get(url, timeout=disconnect_timeout,
                                            allow_redirects=False)
                 try:
                     log("无线会话第二档：断开请求已提交（HTTP %d）"
@@ -345,22 +458,43 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
                 log("无线会话第二档：断开请求失败（%s），仍尝试重新登录"
                     % type(exc).__name__)
             atomic_json(journal, dict(record, stage="disconnected"))
-            after = _read(session, base + "/snnuportal/userstatus.jsp")
-            from campus_reconnect import parse_status_page
-            status = parse_status_page(after or "")
-            if normalize_account(getattr(status, "account", None)) == \
-                    normalize_account(account):
-                log("无线会话第二档：断开后状态页仍显示在线，继续重新登录")
+            remaining = seconds_left()
+            if remaining is not None and remaining < 12:
+                # 复核只是诊断，时间紧时跳过，把余量留给重登（R06）。
+                log("无线会话第二档：剩余时间紧，跳过断开后状态复核，直接重新登录")
             else:
-                log("无线会话第二档：断开后状态页不再显示本账号在线")
+                after = _read(session, base + "/snnuportal/userstatus.jsp",
+                              timeout=(3, operation_timeout(6, reserve=10)))
+                from campus_reconnect import parse_status_page
+                status = parse_status_page(after or "")
+                if normalize_account(getattr(status, "account", None)) == \
+                        normalize_account(account):
+                    log("无线会话第二档：断开后状态页仍显示在线，继续重新登录")
+                else:
+                    log("无线会话第二档：断开后状态页不再显示本账号在线")
             if cancelled():
+                # 断开请求已发出：保留 reserved 冷却，不回滚。
                 return None
         else:
+            atomic_json(journal, record)
             log("无线公网未恢复，身份复核通过，尝试无注销重认证")
         if cancelled():
+            if not disconnect_sent:
+                mark_not_sent("重新登录前取消")
             return None
-        result = relogin()
-        if getattr(result, "ok", False):
+        try:
+            result = relogin()
+        except Exception as exc:
+            if (type(exc).__name__ == "PortalPostGuardBlocked"
+                    and not disconnect_sent):
+                mark_not_sent("安全复核挡回：%s"
+                              % (getattr(exc, "guard_reason", "")
+                                 or "原因未记录"))
+            raise
+        if _post_not_sent(result) and not disconnect_sent:
+            detail = getattr(result, "detail", "") or "安全复核挡回"
+            mark_not_sent(detail)
+        elif getattr(result, "ok", False):
             atomic_json(journal, dict(record, stage="finished", restored=True))
         return result
     finally:

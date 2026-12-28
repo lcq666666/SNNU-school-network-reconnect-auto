@@ -12,11 +12,21 @@ from campus_proxy_compat import merge_bypass
 CLIENT_EXECUTABLES = ("clash verge.exe", "clash-verge.exe", "clash-verge-rev.exe", "verge.exe")
 
 
+#: R10：自动准备失败分永久/瞬时。永久项（记录损坏、多份配置、
+#: 需人工确认）重试不会自愈，慢轮询等人工/环境变化即可，避免每
+#: 5 分钟重复同一结论；瞬时项（客户端运行中待退出、异常）快重试。
+RETRY_TRANSIENT_SECONDS = 60.0
+RETRY_CLIENT_EXIT_SECONDS = 120.0
+RETRY_PERMANENT_SECONDS = 1800.0
+RETRY_READY_SECONDS = 300.0
+
+
 @dataclass(frozen=True)
 class SetupResult:
     ready: bool
     message: str
     changed: bool = False
+    retry_after: float = RETRY_READY_SECONDS
 
 
 class AutomaticSetup:
@@ -35,7 +45,8 @@ class AutomaticSetup:
             return SetupResult(False, "在线守护已暂停")
         pending = self.compat.pending_backup()
         if pending is not None and not self.allow_client_restart:
-            return SetupResult(False, "检测到上次联网软件恢复记录，已保留现状等待人工处理")
+            return SetupResult(False, "检测到上次联网软件恢复记录，已保留现状等待人工处理",
+                               retry_after=RETRY_PERMANENT_SECONDS)
         recover = getattr(self.lifecycle, "recover", None)
         if recover is not None and self.allow_client_restart:
             recover()
@@ -45,12 +56,15 @@ class AutomaticSetup:
             try:
                 journal = json.loads(Path(pending).read_text(encoding="utf-8"))
             except (OSError, UnicodeError, json.JSONDecodeError):
-                return SetupResult(False, "上次代理恢复记录已损坏，已保留现状等待人工处理")
+                return SetupResult(False, "上次代理恢复记录已损坏，已保留现状等待人工处理",
+                                   retry_after=RETRY_PERMANENT_SECONDS)
             if not isinstance(journal, dict):
-                return SetupResult(False, "上次代理恢复记录格式无效，已保留现状等待人工处理")
+                return SetupResult(False, "上次代理恢复记录格式无效，已保留现状等待人工处理",
+                                   retry_after=RETRY_PERMANENT_SECONDS)
             if (journal.get("root") and self.compat.client_running()
                     and not self.allow_client_restart):
-                return SetupResult(False, "联网软件运行中，上次配置恢复将在它退出后继续")
+                return SetupResult(False, "联网软件运行中，上次配置恢复将在它退出后继续",
+                                   retry_after=RETRY_CLIENT_EXIT_SECONDS)
             token = self.lifecycle.pause() if journal.get("root") else []
             try:
                 self.compat.restore(pending)
@@ -70,11 +84,13 @@ class AutomaticSetup:
             self.compat.apply()
             changed = True
         if len(roots) > 1:
-            return SetupResult(False, "基础联网保护已就绪；检测到多份网络配置，已保留现有选择", changed)
+            return SetupResult(False, "基础联网保护已就绪；检测到多份网络配置，已保留现有选择", changed,
+                               retry_after=RETRY_PERMANENT_SECONDS)
         if not roots:
             pac = bool(values.get("AutoConfigURL", {}).get("value"))
             if pac:
-                return SetupResult(False, "基础保护已就绪；当前联网软件需要进一步确认，可在需要帮助时导出诊断", changed)
+                return SetupResult(False, "基础保护已就绪；当前联网软件需要进一步确认，可在需要帮助时导出诊断", changed,
+                                   retry_after=RETRY_PERMANENT_SECONDS)
             return SetupResult(True, "基础联网保护已就绪", changed)
         root = roots[0]
         ready = self.compat.persistent_ready(root)
@@ -84,7 +100,8 @@ class AutomaticSetup:
         if self.compat.client_running() and not self.allow_client_restart:
             if restart_client:
                 return SetupResult(
-                    False, "基础联网保护已就绪；完整兼容规则将在联网软件退出后自动保存", changed)
+                    False, "基础联网保护已就绪；完整兼容规则将在联网软件退出后自动保存", changed,
+                    retry_after=RETRY_CLIENT_EXIT_SECONDS)
             # 2026-12-27 裁决：缺失只写持久源（备份+原子替换），不强写
             # 运行实例、不杀客户端；非阻塞提示用户重载/重启客户端生效。
             self.compat.apply(root, allow_running=True)
@@ -97,7 +114,8 @@ class AutomaticSetup:
             if self.cancelled():
                 return SetupResult(False, "在线守护已暂停", changed)
             if restart_client and not token and ready:
-                return SetupResult(False, "联网软件尚未运行，当前仅保持基础联网保护", changed)
+                return SetupResult(False, "联网软件尚未运行，当前仅保持基础联网保护", changed,
+                                   retry_after=RETRY_CLIENT_EXIT_SECONDS)
             # apply re-reads and backs up files AFTER the client stopped, checks
             # for concurrent changes, and rolls back on any write/refresh failure.
             if not ready:
