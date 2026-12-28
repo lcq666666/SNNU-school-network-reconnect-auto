@@ -258,6 +258,9 @@ DEFAULT_CONFIG = {
     # ---- V0.4-3：确认在线后唤起 UU 远程（方案 §3.3）----
     "remote_restart_enabled": False,  # **默认关闭**：不主动调用即零副作用
     "remote_restart_cooldown": 300,   # 两次真实清退最小间隔秒数
+    # ---- 恢复成功后 UU 健康检查：总外连 0 则重启 GameViewerService ----
+    "uu_service_health_enabled": True,    # **默认开启**；仅恢复事件后触发
+    "uu_service_restart_cooldown": 1800,  # 服务重启限频秒数（下限 1800）
     # ---- V0.11：断链恢复 SLA 与独立任务计划守护 ----
     "recovery_probe_interval": 10,
     "recovery_failure_threshold": 3,
@@ -288,6 +291,11 @@ DEFAULT_CONFIG = {
     "standby_reauth_enabled": False,
     "backup_wifi_profiles": [],
     "backup_wifi_disabled": [],
+    # 备用网络切换默认开；备用列表为空（默认）时不动作。限频下限 900s
+    # 与连续失败阈值由 campus_backup_network 钳制，配置只能更保守。
+    "backup_network_enabled": True,
+    "backup_network_switch_interval": 900,
+    "backup_network_failure_threshold": 3,
     "allow_manual_proxy_recovery": False,
     "auto_wifi_radio_enabled": False,
     "lock_after_autologon": True,
@@ -476,6 +484,19 @@ def _read_remote_app_keys(text: str) -> dict:
             "remote_restart_cooldown": max(60, min(3600, int(cooldown)))}
 
 
+def _read_uu_service_health_keys(text: str) -> dict:
+    """读取 UU 健康检查两键（默认开启；非法值回退默认，冷却下限 1800s）。"""
+    raw = _raw_config(text)
+    enabled = raw.get("uu_service_health_enabled")
+    if not isinstance(enabled, bool):
+        enabled = DEFAULT_CONFIG["uu_service_health_enabled"]
+    cooldown = raw.get("uu_service_restart_cooldown")
+    if not isinstance(cooldown, int) or isinstance(cooldown, bool):
+        cooldown = DEFAULT_CONFIG["uu_service_restart_cooldown"]
+    return {"uu_service_health_enabled": enabled,
+            "uu_service_restart_cooldown": max(1800, min(86400, int(cooldown)))}
+
+
 def _read_recovery_keys(text: str) -> dict:
     """Read V0.11 recovery budgets with bounded, fail-closed defaults."""
     raw = _raw_config(text)
@@ -599,6 +620,7 @@ def load_config() -> dict:
     cfg.update(_read_remote_keys(text))
     cfg.update(_read_snapshot_keys(text))
     cfg.update(_read_remote_app_keys(text))
+    cfg.update(_read_uu_service_health_keys(text))
     cfg.update(_read_recovery_keys(text))
     cfg.update(_read_v06_keys(text))
     cfg.update(_read_update_keys(text))
@@ -615,6 +637,14 @@ def load_config() -> dict:
     cfg["backup_wifi_profiles"] = clean_order(raw.get("backup_wifi_profiles"))
     cfg["backup_wifi_disabled"] = [name for name in clean_order(raw.get("backup_wifi_disabled"))
                                    if name in cfg["backup_wifi_profiles"]]
+    # Default on; only an explicit true (or a missing key) enables it, so
+    # a malformed value fails closed instead of silently switching SSIDs.
+    cfg["backup_network_enabled"] = raw.get("backup_network_enabled", True) is True
+    for key in ("backup_network_switch_interval",
+                "backup_network_failure_threshold"):
+        value = raw.get(key)
+        cfg[key] = value if isinstance(value, int) and not isinstance(value, bool) \
+            else DEFAULT_CONFIG[key]
     cfg["allow_manual_proxy_recovery"] = raw.get("allow_manual_proxy_recovery") is True
     cfg["auto_wifi_radio_enabled"] = raw.get("auto_wifi_radio_enabled") is True
     cfg["standby_reauth_enabled"] = raw.get("standby_reauth_enabled") is True
@@ -1463,6 +1493,14 @@ class TrayApp:
             if not had_outage or not was_running:
                 self._v06_had_outage = False
                 self._v06_uu_was_running = False
+        if (had_outage and was_running
+                and getattr(verification, "allows_recovery", False)
+                and getattr(self, "_uu_health_armed_epoch", None)
+                != request.network_epoch):
+            # 恢复事件已确认：武装 UU 健康检查（独立开关、默认开，
+            # 不依赖 remote_restart_enabled 的无清退唤起；同世代只武装一次）。
+            self._uu_health_armed_epoch = request.network_epoch
+            self._schedule_uu_service_health()
         if not getattr(follow, "schedules_uu_restart", False):
             self.log.info("[恢复] 已满足恢复条件，但 UU 自动恢复未开启"
                           "（remote_restart_enabled=False）：不清退")
@@ -4169,8 +4207,18 @@ class TrayApp:
                     or not self.get_config().get("automatic_proxy_enabled", True))
             result = self._automatic_setup.run()
             self._automatic_setup_message = result.message
+            # R10：按永久/瞬时分类排下轮（旧假件无 retry_after 时
+            # 保持 300 秒）；手动“检查连接”仍可立即重跑。
+            try:
+                retry_after = float(getattr(result, "retry_after", 300) or 300)
+            except (TypeError, ValueError):
+                retry_after = 300.0
+            self._automatic_setup_next = time.monotonic() + max(
+                30.0, min(3600.0, retry_after))
             self.log.info("[自动准备] %s", result.message)
         except Exception as exc:
+            # 异常多为瞬时（超时/文件占用）：60 秒后重试，不等满 300。
+            self._automatic_setup_next = time.monotonic() + 60
             self._automatic_setup_message = "联网保护准备未完成，将在后台重试"
             self.log.warning("[自动准备] 本轮未完成：%s：%s",
                              type(exc).__name__, str(exc)[:200])
@@ -4258,6 +4306,8 @@ class TrayApp:
         with direct_session() as session:
             if post_guard is not None:
                 session.portal_post_guard = post_guard
+                session.portal_post_guard_reason = lambda: getattr(
+                    self, "_portal_post_guard_reason", "")
             if not standby and cfg.get("auto_wifi_radio_enabled") is True:
                 session.hooks["response"].append(self._note_portal_post)
             def run_link():
@@ -4443,6 +4493,12 @@ class TrayApp:
             return repaired
         from dataclasses import replace
         detail = getattr(reset, "detail", "") or "本机无线会话重建未能完成"
+        if getattr(reset, "error", None) == "E_POST_GUARD_BLOCKED":
+            # POST 未发出：如实标记，控制器按门控挡回分级重试，
+            # 不得记为第一档已执行、不得据此升级第二档。
+            return replace(result, no_login_sent=True,
+                           error_code="E_POST_GUARD_BLOCKED",
+                           detail="%s；无线会话重建：%s" % (result.detail, detail))
         return replace(result, no_login_sent=False, detail="%s；无线会话重建：%s" % (result.detail, detail))
 
     def _reset_degraded_wifi_session(self, repair_result, disconnect=False):
@@ -4465,6 +4521,23 @@ class TrayApp:
 
         if not allowed():
             return None
+
+        def observe_fresh():
+            # 差距补（2026-12-28）：旧路径只 observe() 缓存快照，
+            # 从不请求新采集——采集器一旦过期/不可信便永远不可信，
+            # 形成死锁。_observe_snapshot 会（非阻塞）发起采集，
+            # 下一轮分级重试即可拿到可信快照，自包含恢复。
+            observe = getattr(self, "_observe_snapshot", None)
+            if callable(observe):
+                return observe(time.monotonic())
+            return self.snapshot_source().observe(time.monotonic())
+
+        def snapshot_reason(observation):
+            bits = [str(getattr(observation, "reason", "") or ""),
+                    str(getattr(observation, "detail", "") or ""),
+                    str(getattr(observation, "mode", "") or "")]
+            return "/".join(bit for bit in bits if bit) or "原因未记录"
+
         target_ssid = (self.get_config().get("ssid") or "SNNU").strip()
         runner = netdiag.PowerShellRunner(timeout=10)
         observer = NetworkObserver(runner)
@@ -4485,7 +4558,7 @@ class TrayApp:
 
             self._wifi_gate_reason = ""
             if not getattr(observation, "trusted", False):
-                return fail("网络快照不可信")
+                return fail("网络快照不可信（%s）" % snapshot_reason(observation))
             snapshot = getattr(observation, "snapshot", None)
             wifi = getattr(snapshot, "wifi", None)
             egress = getattr(getattr(snapshot, "system", None), "egress", None)
@@ -4551,9 +4624,11 @@ class TrayApp:
         stage = "活动网卡核对"
         started = time.monotonic()
         try:
-            initial = self.snapshot_source().observe(time.monotonic())
+            initial = observe_fresh()
             if not getattr(initial, "trusted", False):
-                self.log.info("[无线会话恢复] 网络快照不可信，保留现有会话")
+                self.log.info("[无线会话恢复] 网络快照不可信（%s），已请求"
+                              "重新采集，保留现有会话并分级重试"
+                              % snapshot_reason(initial))
                 return None
             snapshot = getattr(initial, "snapshot", None)
             wifi = getattr(snapshot, "wifi", None)
@@ -4601,7 +4676,7 @@ class TrayApp:
                 stage = "二次网卡与路由核对"
                 if not allowed():
                     return False
-                fresh = self.snapshot_source().observe(time.monotonic())
+                fresh = observe_fresh()
                 current_report = netdiag.collect_health(netdiag.PowerShellRunner(timeout=10))
                 current = current_wifi(fresh, wifi, current_report, tier1=not disconnect)
                 if current is None:
@@ -4637,40 +4712,57 @@ class TrayApp:
                 return True
 
             def portal_post_guard(_request=None):
-                if not allowed():
+                # 每条挡回都记录子原因并留日志（2026-12-28 12:04
+                # 只看到「安全复核未通过」无法定位）；原因同时挂到
+                # self._portal_post_guard_reason 供 relogin/journal 用。
+                def block(reason):
+                    self._portal_post_guard_reason = reason
+                    self.log.info("[无线会话恢复] portal_post_guard 挡回"
+                                  "（POST 未发出）：%s" % reason)
                     return False
+
+                self._portal_post_guard_reason = ""
+                if not allowed():
+                    return block("恢复未启用或已取消")
                 try:
-                    fresh = self.snapshot_source().observe(time.monotonic())
+                    fresh = observe_fresh()
                     current_report = netdiag.collect_health(runner)
                     if current_wifi(fresh, wifi, current_report, tier1=not disconnect) is None:
-                        return False
+                        return block(getattr(self, "_wifi_gate_reason", "")
+                                     or "活动网卡核对未通过")
                     if engine._wifi_source_ip(current_report, wifi.if_index) != wifi.source_ip:
-                        return False
+                        return block("Wi-Fi 源地址已变化")
                     current_adapter = next(
                         (item for item in current_report.adapters
                          if item.if_index == wifi.if_index and item.name == wifi.interface),
                         None)
                     if (current_adapter is None or current_adapter.media != "wifi"
                             or current_adapter.virtual is True):
-                        return False
+                        return block("当前物理 Wi-Fi 适配器无法确认")
                     if engine.wifi_state(wifi.interface)[0] != target_ssid:
-                        return False
-                except Exception:
-                    return False
+                        return block("当前 SSID 不是目标校园网")
+                except Exception as exc:  # noqa: BLE001 - 异常即挡回并留类型
+                    return block("安全复核异常（%s）" % type(exc).__name__)
                 if not disconnect:
                     return True
                 from campus_hot_standby import _check_safe_remote, _wifi_ipv6_addresses
                 wifi_ipv6 = _wifi_ipv6_addresses(current_report, wifi.if_index)
-                return bool(_check_safe_remote(self, wifi.source_ip, wifi_ipv6))
+                if not _check_safe_remote(self, wifi.source_ip, wifi_ipv6):
+                    return block("远控敏感，第二档断开保留原会话")
+                return True
 
             def relogin():
                 nonlocal stage
                 stage = "绑定无线重新登录"
                 if not portal_post_guard(None):
                     from campus_snnu import BackupLinkResult
-                    self.log.info("[无线会话恢复] 重新登录前安全复核未通过，中止 POST")
-                    return BackupLinkResult(error="E_POST_GUARD_BLOCKED",
-                                            detail="重新登录前安全复核未通过")
+                    reason = (getattr(self, "_portal_post_guard_reason", "")
+                              or "原因未记录")
+                    self.log.info("[无线会话恢复] 重新登录前安全复核未通过"
+                                  "（%s），中止 POST，未消耗冷却" % reason)
+                    return BackupLinkResult(
+                        error="E_POST_GUARD_BLOCKED",
+                        detail="重新登录前安全复核未通过：%s" % reason)
                 kwargs = dict(standby=False, reconnect_wifi=False, force_login=True)
                 try:
                     params = inspect.signature(self._repair_standby_wifi).parameters
@@ -4716,6 +4808,7 @@ class TrayApp:
                     relogin=relogin, operator=cfg_now.get("yys"),
                     reset_interval=reset_interval,
                     enabled=allowed(), cancelled=lambda: not allowed(),
+                    preflight=lambda: portal_post_guard(None),
                     log=self.log.info,
                     **({"disconnect_first": True} if disconnect else {}))
         except Exception as exc:
@@ -4750,7 +4843,7 @@ class TrayApp:
                 partially_online = True
                 continue
             gate_error = getattr(result.gate_result, "error", None)
-            if (not result.captive_portal and gate_error in {"dns", "connection", "timeout"}
+            if (not result.captive_portal and gate_error in {"dns", "connection", "timeout", "fake-ip"}
                     and sum(item.ok is True for item in result.cross_results) >= 2):
                 self.log.warning("[三层恢复] %s 的备用公网探测通过，等待主探测复核", request.role)
                 partially_online = True
@@ -4785,6 +4878,12 @@ class TrayApp:
         if on_routes is not None and on_routes(system_ok, verified_paths, failed_paths):
             self._uu_verified_path = None
             return True
+        if not system_ok and "fake-ip" in (system_detail or "") and not failed:
+            # 系统出口解析被 TUN fake-ip 劫持且接口路径无确认失败：
+            # 探测不可信而非离线，不判失败、不触发重认证死循环。
+            self.log.info("[三层恢复] 系统出口 fake-ip 劫持，探测不可信：%s"
+                          % system_detail)
+            return None
         if system_ok:
             if on_routes is not None and "ethernet" not in verified_paths:
                 return_to_wifi = getattr(self, "_maybe_return_to_campus_wifi", None)
@@ -4923,7 +5022,8 @@ class TrayApp:
         result = guard.apply(path.role, "在线守护验证物理线路后切换",
                              precheck=recheck, postcheck=verify_after_switch)
         if result.ok:
-            self.log.info("[出口切换] 已验证出口及公网：%s", path.role)
+            self.log.info("[出口切换] 已验证出口及公网：%s，UU 待新出口复核后触发",
+                          path.role)
             self.snapshot_source().invalidate("在线守护网络出口已切换")
         else:
             self.log.warning("[出口切换] 未接管：%s", result.detail)
@@ -4992,7 +5092,30 @@ class TrayApp:
                 self._repair_busy.clear()
                 self.notify("备用 Wi-Fi 测试", result if restored else result + "，原连接未能还原")
 
+    def _backup_gate(self):
+        from campus_backup_network import BackupNetworkGate
+        gate = getattr(self, "_backup_network_gate", None)
+        if gate is None:
+            gate = BackupNetworkGate()
+            try:
+                self._backup_network_gate = gate
+            except Exception:
+                pass
+        return gate
+
+    def _campus_parked(self):
+        lifeline = getattr(self, "_lifeline", None)
+        return bool(getattr(lifeline, "_degraded_parked", False))
+
+    def _note_backup_failure(self, *, parked=False):
+        from campus_backup_network import failure_threshold
+        cfg = self.get_config()
+        return self._backup_gate().note_failure(
+            time.monotonic(), parked=parked,
+            threshold=failure_threshold(cfg))
+
     def _try_backup_wifi(self):
+        from campus_backup_network import backup_network_enabled
         from campus_network import NetworkObserver, resolve_roles, _interface_dns
         from campus_recovery_deadline import CampusDeadlineExpired, campus_deadline
         from campus_saved_wifi import enabled_profiles, saved_wifi, visible_wifi, wifi_candidates
@@ -5001,17 +5124,34 @@ class TrayApp:
         def enabled():
             cfg = self.get_config()
             return bool(cfg.get("auto_switch_authorized") and cfg.get("failover_mode") == "AUTO"
-                        and cfg.get("lifeline_enabled") and not self._cancelled())
+                        and cfg.get("lifeline_enabled") and backup_network_enabled(cfg)
+                        and not self._cancelled())
 
         cfg = self.get_config()
         order = enabled_profiles(cfg)
         if not order or not enabled() or time.monotonic() < getattr(self, "_backup_retry_at", 0):
             return False
-        self._backup_retry_at = time.monotonic() + 30
         with direct_session() as session:
             current_online, _ = verify_internet(session, timeout=(1, 1), stop_on_failed_gate=True)
         if current_online:
+            self._backup_gate().note_recovered()
             return True
+        # Debounce: consecutive-failure threshold (parked bypasses it) and
+        # at most one backup transition episode per switch interval.
+        gate = self._backup_gate()
+        decision = gate.can_enter(cfg, time.monotonic(),
+                                  parked=self._campus_parked())
+        if not decision.allowed:
+            self._backup_retry_at = decision.retry_at or time.monotonic() + 30
+            TrayApp._log_repeated(self, "backup-network-gate", logging.INFO,
+                                  "[备用网络] %s" % decision.reason)
+            return False
+        self.log.info("[备用网络] %s，尝试已保存备用 Wi-Fi", decision.reason)
+        # Early exits below (no Wi-Fi role, scan failure) must not spin:
+        # the final-failure path extends this to the full switch budget
+        # when an SSID change was actually attempted.
+        self._backup_retry_at = time.monotonic() + 30
+        switched = False
         runner = netdiag.PowerShellRunner(timeout=5)
         observer = NetworkObserver(runner)
         try:
@@ -5047,11 +5187,20 @@ class TrayApp:
                                 return True
                     if not enabled() or item.profile not in enabled_profiles(self.get_config()):
                         return False
-                    if wifi_state(iface)[0] != item.ssid and not wifi_reconnect(
-                            item.ssid, self.log, profile=item.profile, interface=iface, timeout=12,
-                            wait=lambda: (wifi_state(iface)[0] == item.ssid
-                                          and engine._ipv4_ready(iface))):
-                        continue
+                    if wifi_state(iface)[0] != item.ssid:
+                        if not switched:
+                            # First real SSID change consumes this
+                            # episode's switch slot; further candidates
+                            # in the same episode and the rollback to the
+                            # original SSID are not new episodes.
+                            gate.note_attempt(time.monotonic())
+                            switched = True
+                        if not wifi_reconnect(
+                                item.ssid, self.log, profile=item.profile,
+                                interface=iface, timeout=12,
+                                wait=lambda: (wifi_state(iface)[0] == item.ssid
+                                              and engine._ipv4_ready(iface))):
+                            continue
                     report = observer.observe_wifi_binding()
                     address = engine._wifi_source_ip(report, wifi.if_index)
                     request = engine.PathVerificationRequest(
@@ -5068,8 +5217,17 @@ class TrayApp:
                         online, _ = verify_internet(session, timeout=(2, 2), stop_on_failed_gate=True)
                     if online and getattr(route, "if_index", None) == wifi.if_index:
                         self.log.info("[在线守护] 备用 Wi-Fi %s 已接管系统出口", item.ssid)
+                        gate.note_active(item.profile,
+                                         time.monotonic() if switched else None)
+                        # UU trigger point: the verified backup egress is
+                        # the path the UU wake check re-verifies, so UU
+                        # recovery follows this exit in the same tick
+                        # instead of waiting for a fresh path scan.
+                        self._uu_verified_path = request
                         self.snapshot_source().invalidate("备用 Wi-Fi 接管")
                         return True
+                    gate.note_active(item.profile,
+                                     time.monotonic() if switched else None)
                     self.snapshot_source().invalidate("备用 Wi-Fi 已验证，等待系统出口复核")
                     # The connection itself is usable. Leave it up so the
                     # normal route transaction can validate the transition.
@@ -5082,11 +5240,16 @@ class TrayApp:
             wifi_reconnect(original.ssid, self.log, profile=original.profile,
                            interface=iface, timeout=8,
                            wait=lambda: wifi_state(iface)[0] == original.ssid)
+        from campus_backup_network import switch_interval
+        self._backup_retry_at = (
+            gate.last_switch_at + switch_interval(cfg) if switched
+            else time.monotonic() + 30)
         self.log.info("[在线守护] 本轮没有可用的授权备用 Wi-Fi")
         return False
 
     def _maybe_return_to_campus_wifi(self):
         """Prefer SNNU again only when testing it will not cut an active session."""
+        from campus_backup_network import backup_network_enabled
         from campus_recovery_deadline import campus_deadline
         from campus_route_safety import safe_return
         from campus_saved_wifi import visible_wifi
@@ -5096,6 +5259,7 @@ class TrayApp:
         now = time.monotonic()
         if (not cfg.get("backup_wifi_profiles") or not cfg.get("auto_switch_authorized")
                 or cfg.get("failover_mode") != "AUTO" or self._cancelled()
+                or not backup_network_enabled(cfg)
                 or guard is None or not cfg.get("remote_guard")):
             return
         if not safe_return(self):
@@ -5130,6 +5294,16 @@ class TrayApp:
             return
         if not safe_return(self):
             return
+        # Same 15-minute transition budget as entering backup: a campus
+        # return right after a backup switch waits instead of flapping.
+        # Keep _campus_visible_since so the stability evidence is not lost.
+        gate = TrayApp._backup_gate(self)
+        decision = gate.can_return(cfg, now)
+        if not decision.allowed:
+            TrayApp._log_repeated(self, "backup-network-return", logging.INFO,
+                                  "[备用网络] %s" % decision.reason)
+            return
+        gate.note_attempt(now)
         self._campus_failback_at = now + 300
         self._campus_visible_since = None
         ready = False
@@ -5152,6 +5326,10 @@ class TrayApp:
                                wait=lambda: wifi_state(original.name)[0] == original.ssid)
             self.snapshot_source().invalidate("SNNU 切回复核完成")
         if ready:
+            gate.note_returned(now)
+            # The backup-egress UU path is stale after the SSID change;
+            # UU re-triggers once the campus egress is re-verified.
+            self._uu_verified_path = None
             self.log.info("[在线守护] 远控空闲，已切回 SNNU")
             return True
         with direct_session() as session:
@@ -5188,6 +5366,52 @@ class TrayApp:
         policy = Wake()
         policy.monitor = SessionMonitor()
         return self.__dict__.setdefault("_uu_watch", policy)
+
+    def _uu_service_health_policy(self):
+        from campus_uu_watch import ServiceHealth
+        return self.__dict__.setdefault("_uu_service_health", ServiceHealth())
+
+    def _schedule_uu_service_health(self):
+        """本机恢复成功后武装 UU 健康检查（宽限期满、总外连 0 才重启服务）。
+
+        纯本地触发：不依赖远控会话 / 远程指令。单飞线程等到到期后执行
+        一次检查；开关在到期时再复核，等待期间关闭即不动作。
+        """
+        if self.get_config().get("uu_service_health_enabled", True) is False:
+            return
+        policy = self._uu_service_health_policy()
+        policy.note_recovery()
+        busy = self.__dict__.setdefault(
+            "_uu_service_health_busy", threading.Event())
+        if busy.is_set():
+            return  # 已有线程在等到期；武装状态由 policy 持有，不丢失
+        busy.set()
+
+        def _run():
+            try:
+                while True:
+                    wait = policy.seconds_until_due()
+                    if wait is None:
+                        return
+                    if wait > 0:
+                        _REAL_SLEEP(min(wait, 5.0))
+                        continue
+                    policy.run_due(self)
+                    # 检查期间若有新的恢复事件重新武装，继续等下一次到期。
+                    if policy.seconds_until_due() is None:
+                        return
+            except Exception as exc:  # 健康检查不得影响监测主流程
+                self.log.warning("[UU健康] 健康检查异常：%s", type(exc).__name__)
+            finally:
+                busy.clear()
+
+        try:
+            threading.Thread(target=_run, daemon=True,
+                             name="campus-uu-service-health").start()
+        except Exception as exc:
+            busy.clear()
+            self.log.warning("[UU健康] 健康检查线程启动失败：%s",
+                             type(exc).__name__)
 
     def _lifeline_tick(self):
         if self._lifeline_busy.is_set() or self._repair_busy.is_set():
@@ -5228,6 +5452,8 @@ class TrayApp:
         def fallback():
             if not window.backup_enabled(self.get_config()):
                 return False
+            if TrayApp._campus_parked(self):
+                TrayApp._note_backup_failure(self, parked=True)
             return TrayApp._try_backup_wifi(self)
 
         def campus(action):
@@ -5298,8 +5524,17 @@ class TrayApp:
                 on_routes=lambda online, verified, failed: TrayApp._lifeline_route_tick(
                     self, online, verified, failed))
             if online is True:
+                TrayApp._backup_gate(self).note_recovered()
                 window.clear()
-            elif (online is False or wifi_only_needed) and window.exhausted and fallback():
+            elif online is False:
+                # One confirmed-failure observation per lifeline tick feeds
+                # the backup threshold; unknown (None) never counts.
+                TrayApp._note_backup_failure(
+                    self, parked=TrayApp._campus_parked(self))
+                if window.exhausted and fallback():
+                    window.clear()
+                    return True
+            elif wifi_only_needed and window.exhausted and fallback():
                 window.clear()
                 return True
             return online
@@ -5474,6 +5709,27 @@ class TrayApp:
                 self._lifeline.tick(allow_reboot=bool(
                     self.get_config().get("lifeline_reboot_enabled", False)))
                 self._lifeline_observed_at = time.monotonic()
+                # UU 健康检查只认本机恢复事件：先见断网、后见恢复才武装；
+                # 开机即在线 / 持续在线不触发，未确认（None）保留断网标记。
+                if self._lifeline.last_network is False:
+                    self._uu_health_was_offline = True
+                elif self._lifeline.last_network is True and getattr(
+                        self, "_uu_health_was_offline", False):
+                    self._uu_health_was_offline = False
+                    self._schedule_uu_service_health()
+                if (TrayApp._campus_parked(self)
+                        and self._lifeline.last_network is not True):
+                    # Parked = campus recovery is alarm-and-observe only;
+                    # that is an explicit backup trigger, not a reason to
+                    # sit offline until the campus window expires.  The
+                    # gate still enforces list/switch/15-minute limits,
+                    # and a successful backup sets the UU verified path.
+                    TrayApp._note_backup_failure(self, parked=True)
+                    if fallback():
+                        window.clear()
+                        self._lifeline.last_network = True
+                        self.log.info(
+                            "[备用网络] 停放后已切备用出口，UU 随出口复核触发")
                 if (self._lifeline.last_network is not True or self._lifeline.last_uu is False):
                     standby = getattr(self, "_hot_standby", None)
                     if standby:

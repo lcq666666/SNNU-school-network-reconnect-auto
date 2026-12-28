@@ -213,6 +213,7 @@ def login_with_captcha(session, page_body, page_url, payload, headers,
     if form is None:
         return None
     failure = "Portal 未确认验证码通过"
+    posts_sent = 0
     for attempt in range(max_attempts):
         need_refresh = False
         try:
@@ -235,6 +236,7 @@ def login_with_captcha(session, page_body, page_url, payload, headers,
             failure = "验证码提交或响应读取失败"
             response = session.post(action, data=values, headers=headers,
                                     timeout=(3, 8), allow_redirects=False)
+            posts_sent += 1
             try:
                 body, error = interpret(response)
             finally:
@@ -260,6 +262,16 @@ def login_with_captcha(session, page_body, page_url, payload, headers,
         except (CampusDeadlineExpired, ImportError):
             raise
         except Exception as exc:
+            if type(exc).__name__ == "PortalPostGuardBlocked":
+                # POST 在发出前被挡回：此前没发过则凭据未发出，
+                # 不得消耗冷却；已发过则如实记已发出。
+                return LoginOutcome(
+                    False, "安全复核未通过，登录 POST 未发出：%s"
+                    % (getattr(exc, "guard_reason", "") or "原因未记录"),
+                    status=PortalStatus.AUTH_REQUIRED,
+                    error_code="E_POST_GUARD_BLOCKED",
+                    no_login_sent=posts_sent == 0,
+                    diagnostic="POST_GUARD_BLOCKED")
             # Never include OCR output, credentials, cookies or HTML in diagnostics.
             # A malformed/cross-origin form remains fail-closed; ordinary image,
             # OCR, and transport failures get one bounded same-session retry.

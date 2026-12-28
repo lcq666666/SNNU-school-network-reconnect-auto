@@ -122,12 +122,22 @@ SETTINGS_SPEC = (
     SettingSpec("portal_disconnect_relogin_enabled",
                 "假死会话无注销重认证仍失败时，允许断开并重新登录（含验证码）",
                 "恢复", "在线守护 · 高风险区", "switch", True),
+    SettingSpec("backup_network_enabled",
+                "校园网恢复失败或停放后切换已保存备用 Wi-Fi（默认开启，"
+                "未配置备用列表时不动作，15 分钟至多切换一次）",
+                "恢复", "在线守护 · 日常开关", "switch", True),
     # UU Remote
     SettingSpec("remote_restart_enabled",
                 "网络恢复且接口受限验证通过后，尝试无清退唤起 UU 远程（默认关闭）",
                 "UU Remote", "在线守护 · 日常开关", "switch", False),
     SettingSpec("remote_restart_cooldown", "两次唤起最小间隔（秒）",
                 "UU Remote", "设置 · 高级/UU", "number", 300, 60, 3600),
+    SettingSpec("uu_service_health_enabled",
+                "网络恢复后 UU 仍离线（外连为 0）时自动重启 GameViewerService"
+                "（默认开启，30 分钟至多一次）",
+                "UU Remote", "在线守护 · 日常开关", "switch", True),
+    SettingSpec("uu_service_restart_cooldown", "UU 服务重启最小间隔（秒）",
+                "UU Remote", "设置 · 高级/UU", "number", 1800, 1800, 86400),
     SettingSpec("restart_uu", "重启 UU Remote（手动）",
                 "UU Remote", "设置 · 高级/UU", "action"),
     # 诊断
@@ -165,10 +175,12 @@ OLD_SAVE_KEYS = frozenset({
     "clash_auto_proxy", "proxy_endpoint", "failover_mode",
     "auto_switch_authorized", "failover_lock", "clash_keep", "remote_guard",
     "remote_defer_failback", "remote_restart_enabled",
-    "remote_restart_cooldown", "snapshot_max_age", "snapshot_timeout",
+    "remote_restart_cooldown", "uu_service_health_enabled",
+    "uu_service_restart_cooldown", "snapshot_max_age", "snapshot_timeout",
     "snapshot_interval", "update_check_enabled",
     "allow_manual_proxy_recovery", "lifeline_enabled", "auto_wifi_radio_enabled",
     "lifeline_reboot_enabled", "standby_session_reset_enabled", "standby_reauth_enabled",
+    "backup_network_enabled",
 })
 
 NUMBER_KEYS = tuple(s.key for s in SETTINGS_SPEC if s.kind == "number")
@@ -370,8 +382,14 @@ class GuardPage(QWidget):
          "默认仅监测。开启后可提交登录，可能影响同账号设备。远控繁忙时跳过，始终不注销。"),
         ("allow_manual_proxy_recovery", "代理故障时临时关闭系统代理",
          "确认故障后才临时关闭，恢复后还原原值。"),
+        ("backup_network_enabled", "切换备用 Wi-Fi",
+         "校园网恢复失败或停放后，只切已保存的备用网络；未配置备用列表时"
+         "不动作，15 分钟至多切换一次，校园网恢复后切回。"),
         ("remote_restart_enabled", "网络恢复后唤起 UU",
          "仅尝试唤起，不关闭进程或重启服务。默认关闭。"),
+        ("uu_service_health_enabled", "恢复后 UU 离线时重启其服务",
+         "网络恢复后宽限期满 UU 外连仍为 0，才重启 GameViewerService "
+         "并验证连接；30 分钟至多一次。默认开启。"),
     )
 
     def __init__(self, config: Optional[Mapping] = None,

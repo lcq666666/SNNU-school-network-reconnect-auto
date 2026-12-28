@@ -31,6 +31,12 @@ def is_fake_ip(value) -> bool:
     except (ValueError, TypeError):
         return False
 
+
+class FakeIpResolutionError(OSError):
+    """DNS 只回 198.18.0.0/15 fake-ip（TUN dns-hijack）：解析不可信，
+    不是目标站点不可达。调用方须把它判为探测不可信而非公网失败，
+    否则代理正常时也会误判假死并触发重认证（2026-12-28 12:04）。"""
+
 _shared_ssl_context = None
 _shared_ssl_lock = threading.Lock()
 
@@ -266,6 +272,7 @@ class InterfaceTransport:
         self.timeout = float(timeout)
         self.socket_factory = socket_factory
         self.interface_bound = True
+        self._resolve_state = threading.local()
 
     @staticmethod
     def _is_ipv4(value):
@@ -318,11 +325,18 @@ class InterfaceTransport:
     def _connect_socket(self, host, port, timeout=None):
         eff_timeout = self._effective_timeout(timeout)
         if self._is_ipv4(host):
+            if is_fake_ip(host):
+                raise FakeIpResolutionError(
+                    "fake-ip address rejected: %s" % host)
             addresses = [host]
         elif timeout is None:
             addresses = self.resolve(host)
         else:
             addresses = self._resolve_with_timeout(host, eff_timeout)
+        if not addresses and getattr(self._resolve_state, "fake_ip", False):
+            raise FakeIpResolutionError(
+                "fake-ip DNS answer for %s (198.18.0.0/15 hijack); "
+                "no real address resolved" % host)
         last = None
         for address in addresses:
             sock = self._new_socket()
@@ -394,6 +408,9 @@ class InterfaceTransport:
             sock.close()
 
     def resolve(self, name, timeout=None):
+        # 线程局部标记：并行探测共用同一 transport 时互不污染。
+        # 无真实 DNS（全为 fake-ip 服务器被剔除）同样是 hijack 证据。
+        self._resolve_state.fake_ip = not self.dns_servers
         for server in self.dns_servers:
             try:
                 if timeout is None:
@@ -402,8 +419,12 @@ class InterfaceTransport:
                     result = self._dns_query(name, server, timeout=timeout)
                 real = [addr for addr in result if not is_fake_ip(addr)]
                 if real:
+                    self._resolve_state.fake_ip = False
                     return real
-                # 全 fake-ip：该 DNS 已被 hijack，换下一台；全军覆没返回 []。
+                if result:
+                    # 全 fake-ip：该 DNS 已被 hijack，换下一台继续找真实 IP；
+                    # 全军覆没返回 [] 并保留标记，供 _connect_socket 分类。
+                    self._resolve_state.fake_ip = True
             except OSError:
                 continue
         return []

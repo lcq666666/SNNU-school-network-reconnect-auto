@@ -54,7 +54,7 @@ __all__ = [
 # 版本与取值范围
 # --------------------------------------------------------------------------- #
 #: 应用版本（唯一来源；``pyproject.toml`` 与打包版本资源均应与之一致，F22）。
-__version__ = "0.13.23"
+__version__ = "0.13.24"
 
 #: Portal 认证端口白名单（唯一来源）：根页面在这些端口间轮询跳转，
 #: 所有门控（解析/身份/断开/热备）统一引用，禁止各处硬编码子集。
@@ -730,6 +730,7 @@ def validate_config(raw: Any) -> ConfigLoadResult:
         "remote_probe_interval",
         # V0.4-3：确认在线后清退重启 UU 远程（默认关闭，方案 §3.3）。
         "remote_restart_enabled", "remote_restart_cooldown",
+        "uu_service_health_enabled", "uu_service_restart_cooldown",
         "recovery_probe_interval", "recovery_failure_threshold",
         "auth_retry_cooldown", "captcha_max_attempts",
         "standby_session_reset_cooldown", "watchdog_enabled",
@@ -742,6 +743,8 @@ def validate_config(raw: Any) -> ConfigLoadResult:
     "portal_disconnect_relogin_enabled", "autologon_prompted",
         "standby_reauth_enabled",
         "backup_wifi_profiles", "backup_wifi_disabled", "allow_manual_proxy_recovery",
+        "backup_network_enabled", "backup_network_switch_interval",
+        "backup_network_failure_threshold",
         "auto_wifi_radio_enabled",
     }
     unknown_keys = tuple(sorted(k for k in raw if k not in known))

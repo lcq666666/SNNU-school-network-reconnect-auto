@@ -138,28 +138,69 @@ class RemoteProbe:
 
     @classmethod
     def from_mapping(cls, data: Any) -> "RemoteProbe":
-        """从 ``dict`` 构造（非法/缺失字段一律按空处理，绝不抛错）。"""
+        """从 ``dict`` 构造（绝不抛错；结构损坏按探测失败处理）。
+
+        R01：关键字段类型不对、或列表里混有非对象行时，旧实现静默丢弃
+        后得到空集，进而被判为远控空闲。采集异常必须 fail-closed 为
+        UNKNOWN/敏感，不能把“没采到”当成“确认无人”。
+        """
         if not isinstance(data, dict):
             return cls(error="探测数据非对象")
+        errors = []
+        rows_by_key = {}
+        for key in ("clients", "ports", "udp_endpoints", "run_entries"):
+            value = data.get(key)
+            if value is None:
+                rows_by_key[key] = []
+            elif not isinstance(value, list) or not all(
+                    isinstance(row, dict) for row in value):
+                errors.append("%s 结构无效" % key)
+                rows_by_key[key] = []
+            else:
+                rows_by_key[key] = [dict(row) for row in value]
+        maps_by_key = {}
+        for key in ("sleep_states", "auto_logon"):
+            value = data.get(key)
+            if value is None:
+                maps_by_key[key] = {}
+            elif not isinstance(value, dict):
+                errors.append("%s 结构无效" % key)
+                maps_by_key[key] = {}
+            else:
+                maps_by_key[key] = dict(value)
+        error = data.get("error")
+        if error is not None and not isinstance(error, str):
+            errors.append("error 结构无效")
+            error = None
+        if errors:
+            error = "；".join(([error] if error else []) + errors)
         return cls(
-            clients=[dict(row) for row in (data.get("clients") or [])
-                     if isinstance(row, dict)],
-            ports=[dict(row) for row in (data.get("ports") or [])
-                   if isinstance(row, dict)],
-            udp_endpoints=[dict(row) for row in (data.get("udp_endpoints") or [])
-                           if isinstance(row, dict)],
-            sleep_states=dict(data.get("sleep_states") or {}),
-            auto_logon=dict(data.get("auto_logon") or {}),
-            run_entries=[dict(row) for row in (data.get("run_entries") or [])
-                         if isinstance(row, dict)],
-            error=data.get("error"))
+            clients=rows_by_key["clients"],
+            ports=rows_by_key["ports"],
+            udp_endpoints=rows_by_key["udp_endpoints"],
+            sleep_states=maps_by_key["sleep_states"],
+            auto_logon=maps_by_key["auto_logon"],
+            run_entries=rows_by_key["run_entries"],
+            error=error)
 
     @classmethod
     def from_report(cls, report: Any) -> "RemoteProbe":
         """从 P0 ``netdiag.DiagReport`` 构造（只读诊断报告的 ``remote_control``）。"""
         if report is None:
             return cls(error="诊断报告缺失")
-        return cls.from_mapping(getattr(report, "remote_control", None) or {})
+        probe = cls.from_mapping(getattr(report, "remote_control", None) or {})
+        if not probe.error:
+            # collect() 把单项失败记在 report.errors；远控三项任一失败
+            # 都不得被空集判为空闲（R01）。
+            remote_errors = [
+                "%s 失败（%s）" % (item.get("command"), item.get("error"))
+                for item in (getattr(report, "errors", None) or [])
+                if isinstance(item, dict)
+                and item.get("command") in (
+                    "remote_processes", "remote_tcp", "remote_udp")]
+            if remote_errors:
+                probe.error = "；".join(remote_errors)
+        return probe
 
     def to_dict(self) -> Dict[str, Any]:
         return {"clients": [dict(c) for c in self.clients],
@@ -1004,6 +1045,33 @@ def build_windows_remote_ops(runner: Any, *,
     """
     from tools import netdiag
 
+    def _critical_rows(name, payload, parser, errors, required_keys):
+        """解析关键远控载荷；坏 JSON/缺字段记为采集失败（R01）。
+
+        空输出是 ConvertTo-Json 无结果时的合法形态（确认无进程/连接）；
+        非空但无法解析、行非对象、或关键字段缺失则不是“空闲”证据，
+        必须让上层判 UNKNOWN/敏感。解析器本身把坏数据吞成空集，
+        因此校验要在解析之前做。
+        """
+        text = (payload or "").strip()
+        if text and text not in ("null", "{}"):
+            try:
+                data = json.loads(text)
+            except ValueError:
+                data = None
+            rows = data if isinstance(data, list) else (
+                [data] if isinstance(data, dict) else None)
+            if rows is None or not all(isinstance(row, dict) for row in rows):
+                errors.append("%s 失败（结果无法解析）" % name)
+                return []
+            for row in rows:
+                present = {str(key).casefold() for key in row}
+                if any(key.casefold() not in present
+                       for key in required_keys):
+                    errors.append("%s 失败（结果字段不完整）" % name)
+                    return []
+        return parser(payload)
+
     def _probe(*, with_readiness: bool) -> RemoteProbe:
         errors: List[str] = []
 
@@ -1019,13 +1087,20 @@ def build_windows_remote_ops(runner: Any, *,
 
         if hasattr(runner, "remote_batch"):
             return _probe_batch(with_readiness)
-        processes = netdiag.parse_remote_processes(_run("remote_processes", critical=True))
+        processes = _critical_rows(
+            "remote_processes", _run("remote_processes", critical=True),
+            netdiag.parse_remote_processes, errors, ("Id", "ProcessName"))
         pids = [row["pid"] for row in processes if row.get("pid")]
         ports: List[Dict[str, Any]] = []
         udp: List[Dict[str, Any]] = []
         if pids:
-            ports = netdiag.parse_tcp_ports(_run("remote_tcp", pids, critical=True))
-            udp = netdiag.parse_udp_ports(_run("remote_udp", pids, critical=True))
+            ports = _critical_rows(
+                "remote_tcp", _run("remote_tcp", pids, critical=True),
+                netdiag.parse_tcp_ports, errors,
+                ("State", "OwningProcess", "RemoteAddress"))
+            udp = _critical_rows(
+                "remote_udp", _run("remote_udp", pids, critical=True),
+                netdiag.parse_udp_ports, errors, ("OwningProcess",))
         probe = RemoteProbe(clients=processes, ports=ports, udp_endpoints=udp,
                             error="；".join(errors))
         if with_readiness:
@@ -1057,10 +1132,16 @@ def build_windows_remote_ops(runner: Any, *,
                 return ""
             return out or ""
 
-        processes = netdiag.parse_remote_processes(
-            _out("remote_processes", critical=True))
-        ports = netdiag.parse_tcp_ports(_out("remote_tcp", critical=True))
-        udp = netdiag.parse_udp_ports(_out("remote_udp", critical=True))
+        processes = _critical_rows(
+            "remote_processes", _out("remote_processes", critical=True),
+            netdiag.parse_remote_processes, errors, ("Id", "ProcessName"))
+        ports = _critical_rows(
+            "remote_tcp", _out("remote_tcp", critical=True),
+            netdiag.parse_tcp_ports, errors,
+            ("State", "OwningProcess", "RemoteAddress"))
+        udp = _critical_rows(
+            "remote_udp", _out("remote_udp", critical=True),
+            netdiag.parse_udp_ports, errors, ("OwningProcess",))
         probe = RemoteProbe(clients=processes, ports=ports, udp_endpoints=udp,
                             error="；".join(errors))
         if with_readiness:

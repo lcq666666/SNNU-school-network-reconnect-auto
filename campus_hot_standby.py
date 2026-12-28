@@ -348,7 +348,9 @@ class HotStandby:
                         raise ValueError("invalid journal")
                     stage = record.get("stage")
                     last = record.get("last_attempt")
-                    if stage != "finished":
+                    # not_sent = POST 未发出、无待确认事务，不暂停认证
+                    # （短退避由 reset journal 自身把关）。
+                    if stage not in ("finished", "not_sent"):
                         if (stage != "reserved"
                                 or type(last) not in (int, float) or not math.isfinite(last)
                                 or now - last < reset_interval):

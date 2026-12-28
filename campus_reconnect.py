@@ -317,7 +317,11 @@ class RepeatedLogFilter(logging.Filter):
             message = record.getMessage()
         except Exception:
             return True
-        if self._EXEMPT.search(message):
+        # R11：状态行先按状态名合并，再谈豁免——detail 里出现
+        # “假在线/门控”等豁免词时旧顺序会让每轮状态行全部落盘，
+        # 冲掉日志余量。状态切换仍由下方回切逻辑立即放行；
+        # 非状态的恢复链关键日志保持永不去重。
+        if not message.startswith("状态 ->") and self._EXEMPT.search(message):
             return True
         if message.startswith("状态 ->"):
             # 状态行按状态名合并（v0.13.17）：同一状态下原因文案轮换
@@ -347,6 +351,14 @@ class RepeatedLogFilter(logging.Filter):
             if len(self._seen) > 512:
                 self._seen = {k: v for k, v in self._seen.items()
                               if now - v[0] < self.window}
+                if len(self._seen) > 512:
+                    # 窗口内唯一文案过多时按最旧淘汰，去重表有界，
+                    # 不能随运行时间无限增长（R11 余量）。
+                    for old_key, _old in sorted(
+                            self._seen.items(), key=lambda item: item[1][0]
+                    )[:len(self._seen) - 512]:
+                        if old_key != key:
+                            self._seen.pop(old_key, None)
         if suppressed:
             record.msg = "%s（此前同因重复 %d 次已省略）" % (
                 message, suppressed)
@@ -395,13 +407,33 @@ def setup_logging(verbose: bool, *, guard: bool = False) -> logging.Logger:
     return logger
 
 
+class PortalPostGuardBlocked(requests.RequestException):
+    """POST 在发出前被安全复核挡回：凭据/登录请求**未发出**。
+
+    与网络失败严格区分——上层据此不得消耗 journal 冷却、不得把
+    第一档记为已执行（2026-12-28 12:04）。``guard_reason`` 带子原因。
+    """
+
+    def __init__(self, reason=""):
+        self.guard_reason = str(reason or "")
+        super().__init__("无线热备安全复核未通过（POST 未发出）%s"
+                         % (("：%s" % self.guard_reason) if self.guard_reason else ""))
+
+
 class DeadlineSession(requests.Session):
     portal_post_guard = None
+    #: 可选：返回最近一次 guard 拦截子原因的 callable 或字符串。
+    portal_post_guard_reason = None
 
     def send(self, request, **kwargs):
         if (request.method == "POST" and self.portal_post_guard is not None
                 and not self.portal_post_guard(request)):
-            raise requests.RequestException("无线热备安全复核未通过")
+            reason = self.portal_post_guard_reason
+            try:
+                reason = reason() if callable(reason) else reason
+            except Exception:  # noqa: BLE001 - 原因读取失败不掩盖拦截
+                reason = ""
+            raise PortalPostGuardBlocked(reason or "")
         from urllib3.util import Timeout
         from campus_recovery_deadline import operation_timeout, seconds_left
 
@@ -509,6 +541,10 @@ def _error_kind(exc: Exception) -> str:
     """把请求异常归类为 dns / timeout / connection（供探测分类）。"""
     name = type(exc).__name__.lower()
     text = str(exc).lower()
+    if "fake-ip" in text or "fakeip" in name or "198.18." in text or "198.19." in text:
+        # TUN dns-hijack 只回 198.18.0.0/15 黑洞地址：探测不可信，
+        # 不是站点不可达，绝不能计入公网失败证据。
+        return "fake-ip"
     if "name" in name or "dns" in text or "getaddrinfo" in text or "name resolution" in text:
         return "dns"
     if "timeout" in name:
@@ -598,7 +634,9 @@ def verify_site(session: requests.Session, spec: ProbeSpec,
         return ProbeResult(False, spec.url, error=_error_kind(exc),
                            elapsed=time.monotonic() - start)
     except Exception as exc:  # 非 requests 异常（含假件实现缺陷）：只算该站失败
-        return ProbeResult(False, spec.url, error=type(exc).__name__,
+        kind = _error_kind(exc)
+        return ProbeResult(False, spec.url,
+                           error=kind if kind == "fake-ip" else type(exc).__name__,
                            elapsed=time.monotonic() - start)
     try:
         body = decode_body(resp) or ""
@@ -636,14 +674,20 @@ def verify_internet(session: requests.Session, *,
     if stop_on_failed_gate and not gate_result.ok:
         return False, lines[0]
     hits = 0
+    _cross_results_cache = []
     for spec in cross:
         result = verify_site(session, spec, timeout)
+        _cross_results_cache.append(result)
         if result.ok:
             hits += 1
         lines.append("交叉 %s" % _probe_detail(result))
     ok = bool(gate_result.ok and hits >= min_cross)
     if not ok and gate_result.ok:
         lines.append("交叉命中 %d/%d（需 ≥%d）" % (hits, len(cross), min_cross))
+    if not ok and any(getattr(r, "error", "") == "fake-ip"
+                      for r in (gate_result,) + tuple(
+                          r for r in _cross_results_cache)):
+        lines.append("fake-ip（198.18.0.0/15）DNS 劫持：探测不可信，不判公网失败")
     return ok, "；".join(lines)
 
 
@@ -836,6 +880,10 @@ def _path_problem(path: PathVerificationRequest) -> Optional[str]:
         return "源地址无效（%r）" % (path.source_ip,)
     if not path.dns_servers:
         return "缺少该接口的 DNS 配置（不回退系统全局解析器）"
+    if all(str(v).startswith(("198.18.", "198.19.")) for v in path.dns_servers):
+        # 接口 DNS 全是 TUN fake-ip 服务器：域名探测必然只回黑洞地址，
+        # 判探测不可信而非公网失败（Portal 字面 IP 不受此限）。
+        return "接口 DNS 全为 fake-ip（198.18.0.0/15），域名探测不可信"
     return None
 
 
@@ -875,7 +923,9 @@ def _scoped_site_probe(session: Any, spec: ProbeSpec,
         return ProbeResult(False, spec.url, error=_error_kind(exc),
                            elapsed=time.monotonic() - start), False
     except Exception as exc:  # 非 requests 异常（含假件实现缺陷）：只算该站失败
-        return ProbeResult(False, spec.url, error=type(exc).__name__,
+        kind = _error_kind(exc)
+        return ProbeResult(False, spec.url,
+                           error=kind if kind == "fake-ip" else type(exc).__name__,
                            elapsed=time.monotonic() - start), False
     try:
         body = decode_body(resp) or ""
@@ -1130,6 +1180,10 @@ class PathVerifier:
             _close_quietly(session)
 
         ok = bool(gate_result.ok)
+        if not ok and getattr(gate_result, "error", "") == "fake-ip":
+            return self._unreliable(
+                path, "闸门解析落入 fake-ip（198.18.0.0/15）DNS 劫持，"
+                      "未解析到真实 IP，不判公网失败", started)
         if ok:
             reason = "接口受限轻量确认通过（闸门 PASS；未跑交叉站点）"
         elif portal:
@@ -1149,6 +1203,20 @@ class PathVerifier:
     def _build_result(self, path, gate_result, cross_results, portal, started):
         hits = sum(1 for result in cross_results if result.ok)
         verified = bool(gate_result.ok and hits >= self.min_cross)
+        if not verified:
+            fake_cross = sum(1 for r in cross_results
+                             if getattr(r, "error", "") == "fake-ip")
+            gate_fake = getattr(gate_result, "error", "") == "fake-ip"
+            # fake-ip 站点是「没测成」不是「测失败」：只要它可能改变
+            # 结论（闸门 fake，或补上 fake 交叉即可达标），整轮不可信，
+            # 不得作为假死/重认证证据。其余真实失败足够时照常判失败。
+            if gate_fake or (gate_result.ok
+                             and hits + fake_cross >= self.min_cross
+                             and fake_cross):
+                return self._unreliable(
+                    path, "解析落入 fake-ip（198.18.0.0/15）DNS 劫持，"
+                          "未解析到真实 IP，不判公网失败（闸门 %s）"
+                          % _probe_detail(gate_result), started)
         results = (gate_result,) + tuple(cross_results)
         successful = tuple(_site_host(r.source) for r in results if r.ok)
         failed = tuple(_site_host(r.source) for r in results if not r.ok)
@@ -1765,6 +1833,13 @@ def portal_login_detailed(session: requests.Session, account: str, password: str
     try:
         resp = session.post(base + LOGIN_ACTION, data=payload, headers=headers,
                             timeout=(3, 8), allow_redirects=False)
+    except PortalPostGuardBlocked as exc:
+        return LoginOutcome(False, "安全复核未通过，登录 POST 未发出：%s"
+                            % (exc.guard_reason or "原因未记录"),
+                            status=PortalStatus.AUTH_REQUIRED,
+                            error_code="E_POST_GUARD_BLOCKED",
+                            no_login_sent=True,
+                            diagnostic="POST_GUARD_BLOCKED")
     except requests.RequestException as exc:
         return LoginOutcome(False, "登录请求失败: %s" % type(exc).__name__,
                             status=PortalStatus.AUTH_REQUIRED,

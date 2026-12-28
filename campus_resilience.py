@@ -34,9 +34,11 @@ class CampusRecoveryWindow:
 
     @staticmethod
     def backup_enabled(config):
+        from campus_backup_network import backup_network_enabled
         from campus_saved_wifi import enabled_profiles
         return bool(config.get("auto_switch_authorized")
                     and config.get("failover_mode") == "AUTO"
+                    and backup_network_enabled(config)
                     and enabled_profiles(config))
 
     def prepare_retry(self, config):
@@ -221,6 +223,7 @@ class RecoveryController:
         self._disconnect_done = False
         self._degraded_blocked = 0
         self._degraded_parked = False
+        self._degraded_parked_rounds = 0
         self.lock = threading.RLock()
 
     def save(self):
@@ -513,6 +516,32 @@ class RecoveryController:
         self._disconnect_done = False
         self._degraded_blocked = 0
         self._degraded_parked = False
+        self._degraded_parked_rounds = 0
+
+    @staticmethod
+    def _is_guard_blocked(result):
+        """POST 未发出被门控挡回（快照不可信/guard 子原因等）。"""
+        return (isinstance(result, RepairResult)
+                and result.no_login_sent
+                and str(result.error_code or "") == "E_POST_GUARD_BLOCKED")
+
+    def _blocked_delay(self, delay):
+        """第一档被挡回的分级短退避；超限停放报警但有界重试。"""
+        self._degraded_blocked += 1
+        grades = (60.0, 180.0, 300.0)
+        if self._degraded_blocked <= len(grades):
+            graded = grades[self._degraded_blocked - 1]
+            self.log("Portal 假在线第一档未执行（第 %d 次被门控挡回，"
+                     "POST 未发出），不升级第二档，%g 秒后重试第一档"
+                     % (self._degraded_blocked, graded))
+            return graded
+        self._degraded_parked = True
+        self._degraded_parked_rounds = 0
+        parked = max(delay, float(self.policy.degraded_disconnect_backoff))
+        self.log("Portal 假在线第一档连续 %d 次被门控挡回，报警并停放观察："
+                 "不升级第二档断开，%g 秒后只读复核并自动重试，"
+                 "不依赖人工介入" % (self._degraded_blocked, parked))
+        return parked
 
     def _disconnect_pending(self):
         return (self.policy.degraded_disconnect_enabled
@@ -553,29 +582,18 @@ class RecoveryController:
         ok = outcome.network_ok is True
         if ok:
             self._reset_degraded_escalation()
-        if renewed is None and not ok:
-            # First tier never actually ran (safety checks / cooldown /
-            # missing binding): it must not count as a failed renewal
-            # that unlocks the disconnect tier (2026-12-27 ruling: a
-            # gate-blocked low-risk tier must not escalate to the
-            # destructive disconnect).  Retry once soon; a second
-            # consecutive block parks the incident with an explicit
-            # alarm instead of an infinite 300 s backoff loop
-            # (2026-12-27 20:50 deadlock).
+        if (renewed is None or self._is_guard_blocked(renewed)) and not ok:
+            # First tier never actually ran (safety checks / snapshot
+            # untrusted / guard blocked the POST before it was sent):
+            # it must not count as a failed renewal that unlocks the
+            # disconnect tier (2026-12-27 ruling), nor consume the
+            # journal cooldown (2026-12-28 12:04).  Graded short
+            # backoff 60/180/300 s, then a parked alarm with bounded
+            # automatic retry -- never a permanent deadlock and never
+            # dependent on remote/manual intervention.
             self._degraded_escalated = False
             self._degraded_post_rounds = 0
-            self._degraded_blocked += 1
-            if self._degraded_blocked >= 2:
-                self._degraded_parked = True
-                delay = max(delay, float(self.policy.degraded_disconnect_backoff))
-                self.log("Portal 假在线第一档连续 %d 次被门控挡回，报警并停放观察："
-                         "不升级第二档断开，%g 秒后只读复核，需人工处理或等待"
-                         "网络拓扑变化" % (self._degraded_blocked, delay))
-            else:
-                delay = 60.0
-                self.log("Portal 假在线第一档未执行（第 %d 次被门控挡回），"
-                         "不升级第二档，%g 秒后重试第一档"
-                         % (self._degraded_blocked, delay))
+            delay = self._blocked_delay(delay)
             return outcome, ok, outcome.detail, delay
         if not ok:
             if self._disconnect_pending():
@@ -611,6 +629,11 @@ class RecoveryController:
         else:
             self.log("Portal 假在线第二档结果：断开重登未执行"
                      "（安全核验未通过、冷却中或未找到断开入口）")
+        if self._is_guard_blocked(renewed):
+            # 断开/重登 POST 未发出：不消耗唯一一次第二档机会，
+            # 分级退避后自动重试，失败报警留日志。
+            delay = self._blocked_delay(delay)
+            return outcome, False, outcome.detail, delay
         if renewed is not None:
             self._disconnect_done = True
         ok = outcome.network_ok is True
@@ -695,11 +718,28 @@ class RecoveryController:
                           and outcome.network_ok is False
                           and not outcome.needs_user)):
                     if self._degraded_parked:
-                        delay = max(
-                            delay,
-                            float(self.policy.degraded_disconnect_backoff))
-                        self.log("Portal 假在线停放观察中（第一档门控受阻已报警），"
-                                 "%g 秒后只读复核，不自动断开" % delay)
+                        self._degraded_parked_rounds += 1
+                        if self._degraded_parked_rounds < 2:
+                            delay = max(
+                                delay,
+                                float(self.policy.degraded_disconnect_backoff))
+                            self.log("Portal 假在线停放观察中（第一档门控受阻已报警），"
+                                     "%g 秒后只读复核，不自动断开" % delay)
+                        else:
+                            # 停放有界：快照/拓扑恢复后自动重试第一档，
+                            # 不死锁、不依赖远程介入（报警已留日志）。
+                            self._degraded_parked = False
+                            self._degraded_parked_rounds = 0
+                            self._degraded_blocked = 0
+                            self._degraded_escalated = False
+                            self.log("Portal 假在线停放期满，自动重试第一档"
+                                     "（不升级第二档断开）")
+                            outcome, ok, detail, delay = \
+                                self._escalate_degraded(outcome, delay)
+                    elif self._is_guard_blocked(outcome):
+                        self._degraded_escalated = False
+                        self._degraded_post_rounds = 0
+                        delay = self._blocked_delay(delay)
                     elif not self._degraded_escalated:
                         self._degraded_rounds += 1
                         needed = max(1, int(self.policy.degraded_escalation_rounds))
