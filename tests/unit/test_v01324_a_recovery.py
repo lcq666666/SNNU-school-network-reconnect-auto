@@ -117,7 +117,7 @@ def test_guard_blocked_post_uses_graded_short_backoff(monkeypatch, tmp_path):
                  detail="安全复核未通过：网络快照不可信（stale）")
     args["relogin"] = lambda: calls.append("login") or blocked
     assert reset(**args) is blocked
-    journal = json.loads(args["journal"].read_text())
+    journal = json.loads(args["journal"].read_text(encoding="utf-8"))
     assert journal["stage"] == "not_sent"
     assert journal["blocked_count"] == 1
     assert journal["next_retry_at"] == 1000 + 60
@@ -128,14 +128,14 @@ def test_guard_blocked_post_uses_graded_short_backoff(monkeypatch, tmp_path):
     # After 60 s (not 6 h) it retries; second block grades to 180 s.
     args["clock"] = lambda: 1061
     assert reset(**args) is blocked
-    journal = json.loads(args["journal"].read_text())
+    journal = json.loads(args["journal"].read_text(encoding="utf-8"))
     assert journal["blocked_count"] == 2
     assert journal["next_retry_at"] == 1061 + 180
     # Then a real relogin succeeds and verification-shaped result returns.
     args["clock"] = lambda: 1061 + 181
     args["relogin"] = lambda: calls.append("login") or NS(ok=True)
     assert reset(**args).ok is True
-    assert json.loads(args["journal"].read_text())["stage"] == "finished"
+    assert json.loads(args["journal"].read_text(encoding="utf-8"))["stage"] == "finished"
 
 
 def test_preflight_guard_blocks_before_journal_reserve(monkeypatch, tmp_path):
@@ -151,7 +151,7 @@ def test_disconnect_without_trusted_entry_not_sent(monkeypatch, tmp_path):
     reset, _session, args, calls = setup_reset(monkeypatch, tmp_path)
     assert reset(**args, disconnect_first=True) is None
     assert calls == []
-    journal = json.loads(args["journal"].read_text())
+    journal = json.loads(args["journal"].read_text(encoding="utf-8"))
     assert journal["stage"] == "not_sent"
     assert journal["next_retry_at"] == 1000 + 60
 
@@ -331,7 +331,7 @@ def test_full_chain_ghost_guard_blocked_retry_then_verified(
     assert attempts["n"] == 2                    # blocked once, retried
     assert disconnects == []                     # tier two never unlocked
     assert any("POST 未发出" in line for line in logs)
-    journal = json.loads(args["journal"].read_text())
+    journal = json.loads(args["journal"].read_text(encoding="utf-8"))
     assert journal["stage"] == "finished"        # verified success
 
 
