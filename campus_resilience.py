@@ -530,6 +530,13 @@ class RecoveryController:
                 and str(result.error_code or "") == "E_COLLECT_NOT_READY")
 
     @staticmethod
+    def _is_cooldown_blocked(result):
+        """v0.13.28 冷却挡回单独识别，不与门控挡回混同。"""
+        return (isinstance(result, RepairResult)
+                and result.no_login_sent
+                and str(result.error_code or "") == "E_SESSION_RESET_COOLDOWN")
+
+    @staticmethod
     def _is_guard_blocked(result):
         """POST 未发出被门控挡回（快照不可信/guard 子原因等）。"""
         return (isinstance(result, RepairResult)
@@ -601,6 +608,18 @@ class RecoveryController:
             delay = float(self.policy.collect_not_ready_delay)
             self.log("Portal 假在线第一档采集未就绪（%s），%g 秒后重试，"
                      "不计挡回惩罚" % (outcome.detail, delay))
+            return outcome, ok, outcome.detail, delay
+        if self._is_cooldown_blocked(renewed) and not ok:
+            # v0.13.28 二次假死：第一档冷却中且假死已连续确认，
+            # 允许升第二档（独立 journal 900s 未到期才挡）。
+            self.log("Portal 假在线第一档冷却中（%s），假死连续确认，"
+                     "升级第二档断开重登" % outcome.detail)
+            self._degraded_post_rounds = max(
+                self._degraded_post_rounds,
+                max(1, int(self.policy.degraded_disconnect_rounds)))
+            if self._disconnect_pending():
+                return self._disconnect_relogin(outcome, delay)
+            delay = 30.0
             return outcome, ok, outcome.detail, delay
         if (renewed is None or self._is_guard_blocked(renewed)) and not ok:
             # First tier never actually ran (safety checks / snapshot
@@ -764,6 +783,14 @@ class RecoveryController:
                         delay = float(self.policy.collect_not_ready_delay)
                         self.log("Portal 假在线采集未就绪（%s），%g 秒后"
                                  "重试，不计挡回惩罚" % (detail, delay))
+                    elif self._is_cooldown_blocked(outcome):
+                        # 冷却挡回不计门控惩罚；假死连续确认后升第二档。
+                        self._degraded_escalated = True
+                        if self._disconnect_pending():
+                            outcome, ok, detail, delay = \
+                                self._disconnect_relogin(outcome, delay)
+                        else:
+                            delay = 30.0
                     elif self._is_guard_blocked(outcome):
                         self._degraded_escalated = False
                         self._degraded_post_rounds = 0
