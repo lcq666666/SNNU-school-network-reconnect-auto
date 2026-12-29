@@ -218,7 +218,7 @@ def test_reset_degraded_wifi_passes_operator_and_clamped_cooldown(monkeypatch, t
         app, RepairResult(auth_ok=True, network_ok=False,
                           status=PortalStatus.AUTHENTICATED_DEGRADED))
     assert captured["operator"] == ""
-    assert captured["reset_interval"] == 3600
+    assert captured["reset_interval"] == 100  # v0.13.27 D短冷却
 
 
 # ---------- 3. [H3] tunnel_egress + PhysicalObserver + portal_post_guard ----------
@@ -313,7 +313,7 @@ def test_reset_degraded_wifi_tunnel_checks_physical_route(
     assert bool(called) is allow
 
 
-@pytest.mark.parametrize("disconnect,blocked", [(False, False), (True, True)])
+@pytest.mark.parametrize("disconnect,blocked", [(False, False), (True, False)])  # v0.13.27 A远控不挡
 def test_reset_degraded_wifi_relogin_blocks_when_post_guard_fails(
         monkeypatch, tmp_path, disconnect, blocked):
     # v0.13.23: remote-sensitivity is soft for no-logout tier one, still

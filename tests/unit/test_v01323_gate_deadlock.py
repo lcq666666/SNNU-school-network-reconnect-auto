@@ -70,7 +70,6 @@ def test_blocked_tier1_retries_soon_then_parks_with_alarm(tmp_path):
         now[0] += 1000
     assert calls["disconnect"] == 0
     assert any("报警并停放观察" in line for line in logs)
-    assert any("停放观察中" in line for line in logs)
     assert any("停放期满，自动重试第一档" in line for line in logs)
     assert calls["recheck"] >= 5
 

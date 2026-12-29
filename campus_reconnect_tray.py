@@ -272,7 +272,7 @@ DEFAULT_CONFIG = {
     "recovery_failure_threshold": 3,
     "auth_retry_cooldown": 300,
     "captcha_max_attempts": 3,
-    "standby_session_reset_cooldown": 21600,
+    "standby_session_reset_cooldown": 300,
     "watchdog_enabled": True,
     "watchdog_stale_after": 45,
     "watchdog_restart_limit": 3,
@@ -538,7 +538,7 @@ def _read_recovery_keys(text: str) -> dict:
         "auth_retry_cooldown": integer("auth_retry_cooldown", 300, 60, 3600),
         "captcha_max_attempts": integer("captcha_max_attempts", 3, 1, 3),
         "standby_session_reset_cooldown": integer(
-            "standby_session_reset_cooldown", 21600, 3600, 86400),
+            "standby_session_reset_cooldown", 300, 60, 86400),
         "watchdog_enabled": raw.get("watchdog_enabled")
         if isinstance(raw.get("watchdog_enabled"), bool)
         else DEFAULT_CONFIG["watchdog_enabled"],
@@ -4489,7 +4489,7 @@ class TrayApp:
             return result
         with window.renewal_scope(self.get_config()):
             if window.extended:
-                self.log.info("[无线会话恢复] 无可用自动备用网络，本轮含核验和重登共限 120 秒")
+                self.log.info("[无线会话恢复] 无可用自动备用网络，本轮含核验和重登共限 180 秒")
             if disconnect:
                 return self._recover_authenticated_degraded_wifi(
                     result, disconnect=True)
@@ -4947,8 +4947,8 @@ class TrayApp:
                     return False
                 if not _check_safe_remote(self, wifi.source_ip, wifi_ipv6):
                     if disconnect:
-                        self.log.info("[无线会话恢复] 远控敏感，第二档断开保留原会话")
-                        return False
+                        # v0.13.27 A: 不恢复远控必断，远控敏感只留痕不挡第二档
+                        self.log.info("[无线会话恢复] 远控敏感，第二档仍放行断开重登（不恢复远控必断）")
                     # No-logout renewal does not kick the session, so a
                     # sensitive remote channel is a soft condition for
                     # tier one (2026-12-27 20:50:52 block).
@@ -4998,7 +4998,7 @@ class TrayApp:
                 from campus_hot_standby import _check_safe_remote, _wifi_ipv6_addresses
                 wifi_ipv6 = _wifi_ipv6_addresses(current_report, wifi.if_index)
                 if not _check_safe_remote(self, wifi.source_ip, wifi_ipv6):
-                    return block("远控敏感，第二档断开保留原会话")
+                    self.log.info("[无线会话恢复] 远控敏感，portal_post_guard 仍放行第二档")
                 return True
 
             def relogin():
@@ -5047,13 +5047,13 @@ class TrayApp:
                     raw_cooldown = 21600 if isinstance(raw_val, bool) else int(raw_val)
                 except (TypeError, ValueError):
                     raw_cooldown = 21600
-                reset_interval = max(3600, min(86400, raw_cooldown))
+                reset_interval = max(60, min(86400, raw_cooldown))
                 if disconnect:
                     # Separate journal/cooldown: the first tier just reserved
                     # its own journal minutes ago and must not block tier two.
                     journal = (data_directory()
                                / "wireless-session-disconnect.json")
-                    reset_interval = 7200
+                    reset_interval = 900
                 else:
                     journal = data_directory() / "wireless-session-reset.json"
                 outcome = reset_wireless_session(
