@@ -18,9 +18,9 @@ def test_one_process_per_snapshot(monkeypatch):
     monkeypatch.setattr(runner, "_execute", execute)
     assert netdiag.collect_health(runner).adapters == []
     assert len(calls) == 1
-    assert "Get-NetRoute" in calls[0]
+    assert "MSFT_NetRoute" in calls[0]
     netdiag.collect_wifi_binding(runner)
-    assert "Get-NetRoute" not in calls[1]
+    assert "MSFT_NetRoute" not in calls[1]
 
 
 @pytest.mark.parametrize("output", ["{}", "invalid", '{"adapters":null}'])

@@ -20,6 +20,21 @@ RESET_INTERVAL = 6 * 3600
 NOT_SENT_BACKOFF = (60.0, 180.0, 300.0, 900.0)
 
 
+def _is_collect_not_ready(result):
+    """relogin 结果是否因采集未就绪中止（POST 未发出，不消耗冷却）。"""
+    if result is None:
+        return False
+    if getattr(result, "error", None) == "E_COLLECT_NOT_READY":
+        return True
+    repair = getattr(result, "repair", None)
+    for item in (result, repair):
+        if item is None:
+            continue
+        if str(getattr(item, "error_code", "") or "") == "E_COLLECT_NOT_READY":
+            return bool(getattr(item, "no_login_sent", True))
+    return False
+
+
 def _post_not_sent(result):
     """relagin 结果是否**证明**登录 POST 未发出。"""
     if result is None:
@@ -482,16 +497,34 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
             if not disconnect_sent:
                 mark_not_sent("重新登录前取消")
             return None
+        def mark_collect_not_ready(reason):
+            """回滚 reserved 预留：采集未就绪未发 POST，不消耗冷却也不加退避。"""
+            if previous:
+                atomic_json(journal, previous)
+            else:
+                atomic_json(journal, {
+                    "last_attempt": now - interval,
+                    "stage": "not_sent", "if_index": wifi.if_index,
+                    "blocked_count": 0, "blocked_at": now,
+                    "next_retry_at": now, "reason": str(reason)})
+            log("无线会话恢复：POST 未发出（采集未就绪：%s），不消耗 %d 秒冷却，"
+                "等待采集就绪后短退避重试" % (reason, int(interval)))
+
         try:
             result = relogin()
         except Exception as exc:
             if (type(exc).__name__ == "PortalPostGuardBlocked"
                     and not disconnect_sent):
-                mark_not_sent("安全复核挡回：%s"
-                              % (getattr(exc, "guard_reason", "")
-                                 or "原因未记录"))
+                guard_reason = getattr(exc, "guard_reason", "") or "原因未记录"
+                if guard_reason.startswith("采集未就绪"):
+                    mark_collect_not_ready(guard_reason)
+                else:
+                    mark_not_sent("安全复核挡回：%s" % guard_reason)
             raise
-        if _post_not_sent(result) and not disconnect_sent:
+        if _is_collect_not_ready(result) and not disconnect_sent:
+            detail = getattr(result, "detail", "") or "采集未就绪"
+            mark_collect_not_ready(detail)
+        elif _post_not_sent(result) and not disconnect_sent:
             detail = getattr(result, "detail", "") or "安全复核挡回"
             mark_not_sent(detail)
         elif getattr(result, "ok", False):

@@ -518,7 +518,7 @@ def parse_default_routes(payload: Any) -> List[Dict[str, Any]]:
             "route_metric": _as_int(_pick(row, "RouteMetric")),
             "interface_metric": _as_int(_pick(row, "InterfaceMetric")),
             "protocol": _enum_name(_pick(row, "Protocol"), _ROUTE_PROTOCOLS),
-            "policy_store": str(_pick(row, "PolicyStore") or "") or None,
+            "policy_store": str(_pick(row, "PolicyStore", "Store") or "") or None,
         })
     return rows
 
@@ -1350,6 +1350,9 @@ _HEALTH_QUERIES = {
                     "AddressFamily,IPAddress,PrefixLength,AddressState",
     "dns_servers": _CIM + "MSFT_DNSClientServerAddress | Where-Object { $_.AddressFamily -eq 2 } "
                    "| Select-Object InterfaceIndex,ServerAddresses",
+    "default_routes": _CIM + "MSFT_NetRoute -Filter \"DestinationPrefix='0.0.0.0/0' OR DestinationPrefix='::/0'\" "
+                      "| Select-Object InterfaceIndex,InterfaceAlias,DestinationPrefix,NextHop,"
+                      "RouteMetric,InterfaceMetric,Protocol,Store",
 }
 
 
