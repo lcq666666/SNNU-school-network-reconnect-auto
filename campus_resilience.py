@@ -56,7 +56,7 @@ class CampusRecoveryWindow:
         if (config.get("standby_session_reset_enabled") and not self.extended
                 and not self.backup_enabled(config)):
             # Anchor to the existing deadline. Rechecks must never renew the budget.
-            self.expires_at += 75.0
+            self.expires_at += 135.0  # v0.13.27 B: 总窗口180s覆盖慢采集+核验+预留
             self.extended = True
         return campus_deadline(self.expires_at, self.clock)
 
@@ -183,7 +183,7 @@ class RecoveryPolicy:
     # backs off long and asks for a human instead of kicking repeatedly.
     degraded_disconnect_enabled: bool = True
     degraded_disconnect_rounds: int = 2
-    degraded_disconnect_backoff: float = 900.0
+    degraded_disconnect_backoff: float = 300.0  # v0.13.27 F/D
     # v0.13.25：guard 有界等待后采集仍未就绪（快照过期/采集在途超时）
     # 不是门控挡回惩罚：短退避后重试第一档，不计 _degraded_blocked、
     # 不停放、不升级第二档。采集链路自愈后下一轮即可执行。
@@ -312,7 +312,7 @@ class RecoveryController:
                 self.state.update(stage="healthy", outage_at=None, next_action=0)
                 self._clear_outage_timer()
                 self.save()
-            self.detail = "网络状态未确认（采集失败或系统出口未确认），等待复核"
+            self.detail = "网络状态未确认（采集失败或系统出口未确认），绑WiFi假死检查继续"  # v0.13.27 E解耦
             self._try_wifi_only_repair(now)
             return
         uu_omitted = (network is True and self.ops.uu_required is not None
@@ -539,7 +539,7 @@ class RecoveryController:
     def _blocked_delay(self, delay):
         """第一档被挡回的分级短退避；超限停放报警但有界重试。"""
         self._degraded_blocked += 1
-        grades = (60.0, 180.0, 300.0)
+        grades = (30.0, 60.0, 120.0)
         if self._degraded_blocked <= len(grades):
             graded = grades[self._degraded_blocked - 1]
             self.log("Portal 假在线第一档未执行（第 %d 次被门控挡回，"
@@ -745,12 +745,8 @@ class RecoveryController:
                           and not outcome.needs_user)):
                     if self._degraded_parked:
                         self._degraded_parked_rounds += 1
-                        if self._degraded_parked_rounds < 2:
-                            delay = max(
-                                delay,
-                                float(self.policy.degraded_disconnect_backoff))
-                            self.log("Portal 假在线停放观察中（第一档门控受阻已报警），"
-                                     "%g 秒后只读复核，不自动断开" % delay)
+                        if False:  # v0.13.27 F: 停放改降频重试，不再只读观察
+                            pass
                         else:
                             # 停放有界：快照/拓扑恢复后自动重试第一档，
                             # 不死锁、不依赖远程介入（报警已留日志）。

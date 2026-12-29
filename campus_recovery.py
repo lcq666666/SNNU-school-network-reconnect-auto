@@ -273,9 +273,8 @@ class RecoveryCoordinator:
                                 notes=(note,), **base)
 
         if self._uu_armed.get(path) != epoch:
-            note = ("本次验证（%s/epoch=%d）不属于任何可用路径恢复事件：不重启 UU"
-                    % (path, epoch))
-            return RecoveryPlan(verified=True, steps=(), notes=(note,), **base)
+            # v0.13.27 C: 结果导向——公网已验证恢复即安排UU重启，不看事件分类
+            self._uu_armed[path] = epoch
 
         if (self.last_uu_restart_at is not None
                 and float(now) - float(self.last_uu_restart_at) < self.uu_cooldown):
