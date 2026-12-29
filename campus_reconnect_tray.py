@@ -4489,7 +4489,7 @@ class TrayApp:
             return result
         with window.renewal_scope(self.get_config()):
             if window.extended:
-                self.log.info("[无线会话恢复] 无可用自动备用网络，本轮含核验和重登共限 90 秒")
+                self.log.info("[无线会话恢复] 无可用自动备用网络，本轮含核验和重登共限 120 秒")
             if disconnect:
                 return self._recover_authenticated_degraded_wifi(
                     result, disconnect=True)

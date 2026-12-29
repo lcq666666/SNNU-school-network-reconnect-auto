@@ -204,7 +204,12 @@ class HotStandby:
     def inspect(self, link):
         from campus_recovery_deadline import campus_deadline
         try:
-            with campus_deadline(self.clock() + 40, self.clock):
+            # 65 = the pre-v0.13.26 verification budget (40 - 15 reserve)
+            # plus the raised 40 s relogin reserve in
+            # reset_wireless_session.  A 40 s window can never satisfy
+            # reserve=40, so every online-standby renewal aborted with
+            # CampusDeadlineExpired before any POST (2026-12-29 CI).
+            with campus_deadline(self.clock() + 65, self.clock):
                 return self._inspect(link)
         except Exception as exc:
             self.app.log.warning("[无线热备] 核验中断：%s", type(exc).__name__)
