@@ -79,7 +79,7 @@ def test_h1_reset_interval_custom_and_clamped(monkeypatch, tmp_path):
     reset, _, args, calls = setup_reset(monkeypatch, tmp_path)
     assert reset(**args, reset_interval=3600) == "restored"
     args["clock"] = lambda: 4599
-    assert reset(**args, reset_interval=3600) is None
+    assert reset(**args, reset_interval=3600).error == "E_SESSION_RESET_COOLDOWN"
     args["clock"] = lambda: 4600
     assert reset(**args, reset_interval=3600) == "restored"
     assert calls == ["login", "login"]
@@ -90,14 +90,14 @@ def test_h1_reset_interval_custom_and_clamped(monkeypatch, tmp_path):
     guard, session, link, adapter, original, _ = _standby_harness(
         monkeypatch, tmp_path / "low", cfg=cfg_low, online=True, login_fn=lambda *a, **k: NS(ok=True))
     guard.authenticate(session, 8602, link, adapter, cfg_low, original)
-    assert seen["reset_interval"] == 3600 and seen["operator"] == "mobile"
+    assert seen["reset_interval"] == 60 and seen["operator"] == "mobile"
 
     seen.clear()
     cfg_high = dict(standby_session_reset_cooldown=999999)
     guard, session, link, adapter, original, _ = _standby_harness(
         monkeypatch, tmp_path / "high", cfg=cfg_high, online=True, login_fn=lambda *a, **k: NS(ok=True))
     guard.authenticate(session, 8602, link, adapter, cfg_high, original)
-    assert seen["reset_interval"] == 86400 and seen["operator"] == "mobile"
+    assert seen["reset_interval"] == 300 and seen["operator"] == "mobile"
 
 
 def test_h1_reserved_journal_expiry_and_corrupt_files(monkeypatch, tmp_path):
@@ -115,7 +115,7 @@ def test_h1_reserved_journal_expiry_and_corrupt_files(monkeypatch, tmp_path):
     guard, session, link, adapter, original, _ = _standby_harness(
         monkeypatch, tmp_path / "active_r", cfg=cfg, online=False,
         login_fn=lambda *a, **k: pytest.fail("must not login"),
-        journal_data={"stage": "reserved", "last_attempt": 99_000.0, "if_index": 5}, now_wall=100_000.0)
+        journal_data={"stage": "reserved", "last_attempt": 99_800.0, "if_index": 5}, now_wall=100_000.0)
     assert "待确认事务" in guard.authenticate(session, 8602, link, adapter, cfg, original).detail
 
     guard, session, link, adapter, original, journal = _standby_harness(

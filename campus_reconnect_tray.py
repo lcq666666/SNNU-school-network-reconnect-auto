@@ -537,8 +537,9 @@ def _read_recovery_keys(text: str) -> dict:
         "recovery_failure_threshold": integer("recovery_failure_threshold", 3, 1, 10),
         "auth_retry_cooldown": integer("auth_retry_cooldown", 300, 60, 3600),
         "captcha_max_attempts": integer("captcha_max_attempts", 3, 1, 3),
+        # v0.13.28 冷却迁移：存量 3600/21600 自动降至 ≤300。
         "standby_session_reset_cooldown": integer(
-            "standby_session_reset_cooldown", 300, 60, 86400),
+            "standby_session_reset_cooldown", 300, 60, 300),
         "watchdog_enabled": raw.get("watchdog_enabled")
         if isinstance(raw.get("watchdog_enabled"), bool)
         else DEFAULT_CONFIG["watchdog_enabled"],
@@ -4527,7 +4528,8 @@ class TrayApp:
         from dataclasses import replace
         detail = getattr(reset, "detail", "") or "本机无线会话重建未能完成"
         if getattr(reset, "error", None) in ("E_POST_GUARD_BLOCKED",
-                                            "E_COLLECT_NOT_READY"):
+                                            "E_COLLECT_NOT_READY",
+                                            "E_SESSION_RESET_COOLDOWN"):
             # POST 未发出：如实标记。门控挡回按分级重试；采集未就绪
             # 短退避不计惩罚（v0.13.25）。两者都不得记为第一档已
             # 执行、不得据此升级第二档。
@@ -5043,11 +5045,12 @@ class TrayApp:
                 stage = "校园身份核对"
                 cfg_now = self.get_config()
                 try:
-                    raw_val = cfg_now.get("standby_session_reset_cooldown", 21600)
-                    raw_cooldown = 21600 if isinstance(raw_val, bool) else int(raw_val)
+                    raw_val = cfg_now.get("standby_session_reset_cooldown", 300)
+                    raw_cooldown = 300 if isinstance(raw_val, bool) else int(raw_val)
                 except (TypeError, ValueError):
-                    raw_cooldown = 21600
-                reset_interval = max(60, min(86400, raw_cooldown))
+                    raw_cooldown = 300
+                # v0.13.28 存量冷却迁移上限 300（第二档独立 900 不受影响）。
+                reset_interval = max(60, min(300, raw_cooldown))
                 if disconnect:
                     # Separate journal/cooldown: the first tier just reserved
                     # its own journal minutes ago and must not block tier two.

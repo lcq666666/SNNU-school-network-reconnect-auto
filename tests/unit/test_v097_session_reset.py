@@ -34,7 +34,7 @@ def test_reset_relogs_in_and_persists_six_hour_cooldown(monkeypatch, tmp_path):
     assert reset(**args) == "restored"
     assert calls == ["login"]
     assert args["journal"].exists()
-    assert reset(**args) is None
+    assert reset(**args) .error == "E_SESSION_RESET_COOLDOWN"
     assert calls == ["login"]
     args["clock"] = lambda: 22600
     assert reset(**args) == "restored"
@@ -71,7 +71,7 @@ def test_renew_does_not_need_logout(monkeypatch, tmp_path):
     session.route("http://202.117.144.205:8602/snnuportal/logoff", requests.Timeout())
     assert reset(**args) == "restored"
     assert calls == ["login"]
-    assert reset(**args) is None
+    assert reset(**args) .error == "E_SESSION_RESET_COOLDOWN"
 
 
 def test_later_bound_login_finishes_interrupted_reset_without_second_logout(monkeypatch, tmp_path):
@@ -87,7 +87,7 @@ def test_later_bound_login_finishes_interrupted_reset_without_second_logout(monk
     assert json.loads(args["journal"].read_text()) == {
         "last_attempt": 1000, "stage": "finished", "if_index": 5, "restored": True,
     }
-    assert reset(**args) is None
+    assert reset(**args) .error == "E_SESSION_RESET_COOLDOWN"
     assert sum(call["url"].endswith("/logoff") for call in session.calls) == 0
 
 

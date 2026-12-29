@@ -20,7 +20,7 @@ def test_slow_confirmed_session_reaches_bound_login(monkeypatch, tmp_path, elaps
         now[0] = elapsed
         assert seconds_left() == 180 - elapsed
         restored = reset(**args)
-        assert reset(**args) is None
+        assert reset(**args) .error == "E_SESSION_RESET_COOLDOWN"
         return restored
 
     app = SimpleNamespace(get_config=lambda: dict(standby_session_reset_enabled=True),

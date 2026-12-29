@@ -14,7 +14,6 @@ from campus_install import atomic_json, data_directory
 from campus_network import WindowsProbeEngine
 from campus_resilience import StandbyWifiGuard, read_device_limit
 from campus_session_reset import (
-    RESET_INTERVAL,
     _identity_matches,
     finish_interrupted_login,
     has_confirmed_internet_failure,
@@ -52,12 +51,13 @@ def _wifi_ipv6_addresses(report, if_index):
 
 def _reset_interval(cfg):
     try:
-        value = cfg.get("standby_session_reset_cooldown", RESET_INTERVAL)
+        value = cfg.get("standby_session_reset_cooldown", 300)
         if isinstance(value, bool):
-            return RESET_INTERVAL
-        return max(3600, min(86400, int(value)))
+            return 300
+        # v0.13.28 存量冷却迁移：3600/21600 自动降至 ≤300。
+        return max(60, min(300, int(value)))
     except (TypeError, ValueError):
-        return RESET_INTERVAL
+        return 300
 
 
 def _auth_retry_cooldown(cfg):

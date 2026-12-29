@@ -18,6 +18,9 @@ RESET_INTERVAL = 6 * 3600
 #: 第一档无注销重认证是低风险动作，未发出绝不能吃满 6 小时冷却
 #: （2026-12-28 12:04），但也不能零间隔重试刷 Portal。
 NOT_SENT_BACKOFF = (60.0, 180.0, 300.0, 900.0)
+#: v0.13.28: 第一档认证成功但公网未恢复不吃满冷却，短退避后可升第二档/重试。
+NOT_RESTORED_BACKOFF = 300.0
+E_SESSION_RESET_COOLDOWN = "E_SESSION_RESET_COOLDOWN"
 
 
 def _is_collect_not_ready(result):
@@ -348,7 +351,7 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 log("无线会话恢复记录无法读取，保留现有会话")
                 return None
-            if previous.get("stage") == "not_sent":
+            if previous.get("stage") in ("not_sent", "not_restored"):
                 # POST 未发出只吃分级短退避，不吃满 reset_interval。
                 retry_at = previous.get("next_retry_at")
                 if type(retry_at) in (int, float) and math.isfinite(retry_at):
@@ -356,14 +359,27 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
                 else:
                     remaining = interval - (now - last)
                 if remaining > 0:
-                    log("无线旧会话重建短退避中（POST 未发出，第 %s 次），"
-                        "还需 %d 秒" % (previous.get("blocked_count", "?"),
+                    log("无线旧会话重建短退避中（stage=%s，第 %s 次），"
+                        "还需 %d 秒" % (previous.get("stage"),
+                                        previous.get("blocked_count", "?"),
                                         int(remaining)))
-                    return None
+                    from types import SimpleNamespace
+                    return SimpleNamespace(
+                        ok=False, error=E_SESSION_RESET_COOLDOWN,
+                        detail="旧会话重建短退避中（stage=%s），还需 %d 秒"
+                               % (previous.get("stage"), int(remaining)),
+                        no_login_sent=True, repair=None,
+                        cooldown_remaining=float(remaining))
             elif now - last < interval:
                 remaining = int(max(0, interval - (now - last)))
                 log("无线旧会话重建处于冷却（%d 秒），还需 %d 秒" % (int(interval), remaining))
-                return None
+                from types import SimpleNamespace
+                return SimpleNamespace(
+                    ok=False, error=E_SESSION_RESET_COOLDOWN,
+                    detail="旧会话重建处于冷却（%d 秒），还需 %d 秒"
+                           % (int(interval), remaining),
+                    no_login_sent=True, repair=None,
+                    cooldown_remaining=float(remaining))
 
         def mark_not_sent(reason):
             """回滚 journal：未发出只记分级短退避，保留报警日志。
@@ -529,6 +545,23 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
             mark_not_sent(detail)
         elif getattr(result, "ok", False):
             atomic_json(journal, dict(record, stage="finished", restored=True))
+        else:
+            repair = getattr(result, "repair", None)
+            auth_ok = getattr(repair, "auth_ok", getattr(result, "auth_ok", None))
+            network_ok = getattr(repair, "network_ok",
+                                 getattr(result, "network_ok", None))
+            if auth_ok is True and network_ok is not True and not disconnect_sent:
+                # v0.13.28 二次假死死锁：认证成功公网未恢复只短退避，
+                # 不吃满 interval；新 epoch 假死可升第二档（独立 journal）。
+                backoff = min(NOT_RESTORED_BACKOFF, interval) if interval > 0 else NOT_RESTORED_BACKOFF
+                atomic_json(journal, {
+                    "last_attempt": now - interval + backoff,
+                    "stage": "not_restored", "if_index": wifi.if_index,
+                    "blocked_count": 0, "blocked_at": now,
+                    "next_retry_at": now + backoff,
+                    "reason": "认证确认但公网未恢复"})
+                log("无线会话恢复：认证确认但公网未恢复，stage=not_restored，"
+                    "短退避 %d 秒（不吃满 %d 秒冷却）" % (int(backoff), int(interval)))
         return result
     finally:
         _LOCK.release()
