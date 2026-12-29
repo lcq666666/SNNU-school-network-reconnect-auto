@@ -131,12 +131,12 @@ def test_implicit_row_end_and_ambiguous_devices(monkeypatch, tmp_path):
     assert reset(**args) == "restored"
 
 
-@pytest.mark.parametrize("elapsed,expected", [(39, False), (23, True)])
+@pytest.mark.parametrize("elapsed,expected", [(69, False), (23, True)])
 def test_replay_login_reserve(monkeypatch, tmp_path, elapsed, expected):
     from campus_recovery_deadline import CampusDeadlineExpired, campus_deadline
 
     reset, session, args, calls = setup_reset(monkeypatch, tmp_path)
-    with campus_deadline(45, clock=lambda: elapsed):
+    with campus_deadline(75, clock=lambda: elapsed):
         if expected:
             assert reset(**args) == "restored"
         else:

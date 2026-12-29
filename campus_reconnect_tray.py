@@ -4489,7 +4489,7 @@ class TrayApp:
             return result
         with window.renewal_scope(self.get_config()):
             if window.extended:
-                self.log.info("[无线会话恢复] 无可用自动备用网络，本轮含核验和重登共限 90 秒")
+                self.log.info("[无线会话恢复] 无可用自动备用网络，本轮含核验和重登共限 120 秒")
             if disconnect:
                 return self._recover_authenticated_degraded_wifi(
                     result, disconnect=True)
@@ -4622,8 +4622,68 @@ class TrayApp:
                 detail="网络快照不可信（%s）：%s" % (where, reason))
 
         target_ssid = (self.get_config().get("ssid") or "SNNU").strip()
-        runner = netdiag.PowerShellRunner(timeout=10)
+        runner = netdiag.PowerShellRunner(timeout=12)
         observer = NetworkObserver(runner)
+        _report_cache = {"report": None, "at": 0.0}
+
+        def is_collect_not_ready_reason(reason):
+            text = str(reason or "")
+            if text.startswith("采集未就绪"):
+                return True
+            if "网络快照不可信" in text and any(
+                    token in text.upper() for token in (
+                        "STALE", "COLLECTING", "COLLECT_ERROR",
+                        "COLLECT_TIMEOUT", "PARTIAL", "NO_DATA")):
+                return True
+            return any(token in text for token in (
+                "网络采集查询失败", "批量查询", "查询超时", "TimeoutExpired"))
+
+        def is_collect_exception(exc):
+            if isinstance(exc, TimeoutError):
+                return True
+            if isinstance(exc, (RuntimeError, OSError)):
+                text = str(exc)
+                return any(token in text for token in (
+                    "网络采集查询失败", "批量查询", "查询超时", "TimeoutExpired"))
+            return False
+
+        def collect_report(*, force=False):
+            """带极短 TTL（3s）的实时网卡采集：消除 preflight→relogin 毫秒级重复冷启动。"""
+            now_mono = time.monotonic()
+            cached = _report_cache["report"]
+            if (not force and cached is not None
+                    and now_mono - _report_cache["at"] <= 3.0):
+                return cached
+            fresh_report = netdiag.collect_health(
+                netdiag.PowerShellRunner(timeout=12))
+            _report_cache["report"] = fresh_report
+            _report_cache["at"] = time.monotonic()
+            return fresh_report
+
+        def check_target_ssid(interface_name):
+            """实时复核 SSID；区分 netsh 查询异常与确认为异 SSID/已断开。"""
+            actual_ssid, wifi_st = engine.wifi_state(interface_name)
+            state_norm = str(wifi_st or "").strip().lower()
+            if actual_ssid == target_ssid:
+                return True, ""
+            if actual_ssid is None and state_norm in (
+                    "", "error", "unknown", "no-wireless"):
+                # 瞬时 netsh 超时或空输出：短重试一次再定性。
+                actual_ssid, wifi_st = engine.wifi_state(interface_name)
+                state_norm = str(wifi_st or "").strip().lower()
+                if actual_ssid == target_ssid:
+                    return True, ""
+                if actual_ssid is None and state_norm in ("", "error", "unknown"):
+                    return False, (
+                        "采集未就绪：SSID 查询失败"
+                        "（接口=%s，状态=%s，期望=%s）"
+                        % (interface_name or "默认",
+                           wifi_st or "空", target_ssid))
+            return False, (
+                "当前 SSID 不是目标校园网"
+                "（实测=%s，状态=%s，接口=%s，期望=%s）"
+                % (actual_ssid or "无", wifi_st or "未知",
+                   interface_name or "默认", target_ssid))
 
         def current_wifi(observation, expected, report, *, tier1=False):
             # Gate grading (2026-12-27 20:50 deadlock ruling): identity
@@ -4757,8 +4817,9 @@ class TrayApp:
                         return fail("剔除隧道后物理出口不是当前 Wi-Fi")
                     self.log.info("[无线会话恢复] 物理出口核对未确认 Wi-Fi，"
                                   "第一档绑卡+身份核对后放行")
-            if engine.wifi_state(wifi.interface)[0] != target_ssid:
-                return fail("当前 SSID 不是目标校园网")
+            ssid_ok, ssid_reason = check_target_ssid(wifi.interface)
+            if not ssid_ok:
+                return fail(ssid_reason)
             return snapshot, wifi
 
         stage = "活动网卡核对"
@@ -4788,7 +4849,7 @@ class TrayApp:
                               % (original, (wifi.if_index, wifi.source_ip,
                                             wifi.interface)))
                 return None
-            report = netdiag.collect_health(netdiag.PowerShellRunner(timeout=10))
+            report = collect_report(force=True)
             selected = current_wifi(initial, wifi, report, tier1=not disconnect)
             if selected is None:
                 reason = (getattr(self, "_wifi_gate_reason", "")
@@ -4798,11 +4859,7 @@ class TrayApp:
                 # 子原因传播：采集未就绪短退避不计惩罚，其余门控挡回
                 # 分级退避；不再返回 None 让控制器无原因计挡回。
                 from campus_snnu import BackupLinkResult
-                soft = reason.startswith("采集未就绪") or (
-                    "网络快照不可信" in reason and any(
-                        token in reason.upper() for token in (
-                            "STALE", "COLLECTING", "COLLECT_ERROR",
-                            "COLLECT_TIMEOUT", "PARTIAL", "NO_DATA")))
+                soft = is_collect_not_ready_reason(reason)
                 return BackupLinkResult(
                     error=("E_COLLECT_NOT_READY" if soft
                            else "E_POST_GUARD_BLOCKED"),
@@ -4840,7 +4897,18 @@ class TrayApp:
                     self.log.info("[无线会话恢复] 二次核对时恢复未启用或已取消")
                     return False
                 fresh = observe_fresh()
-                current_report = netdiag.collect_health(netdiag.PowerShellRunner(timeout=10))
+                try:
+                    current_report = collect_report(force=True)
+                except Exception as exc:  # noqa: BLE001 - 采集失败走软退避
+                    msg = str(exc)[:160] or "无详情"
+                    if is_collect_exception(exc):
+                        self._wifi_gate_reason = (
+                            "采集未就绪：二次核对采集失败（%s：%s）"
+                            % (type(exc).__name__, msg))
+                        self.log.info("[无线会话恢复] %s，短退避重试"
+                                      % self._wifi_gate_reason)
+                        return False
+                    raise
                 current = current_wifi(fresh, wifi, current_report, tier1=not disconnect)
                 if current is None:
                     self.log.info("[无线会话恢复] 二次核对未通过（%s），保留原会话"
@@ -4902,7 +4970,7 @@ class TrayApp:
                     return block("恢复未启用或已取消")
                 try:
                     fresh = observe_fresh()
-                    current_report = netdiag.collect_health(runner)
+                    current_report = collect_report(force=False)
                     if current_wifi(fresh, wifi, current_report, tier1=not disconnect) is None:
                         return block(getattr(self, "_wifi_gate_reason", "")
                                      or "活动网卡核对未通过")
@@ -4915,12 +4983,16 @@ class TrayApp:
                     if (current_adapter is None or current_adapter.media != "wifi"
                             or current_adapter.virtual is True):
                         return block("当前物理 Wi-Fi 适配器无法确认")
-                    if engine.wifi_state(wifi.interface)[0] != target_ssid:
-                        return block("当前 SSID 不是目标校园网")
+                    ssid_ok, ssid_reason = check_target_ssid(wifi.interface)
+                    if not ssid_ok:
+                        return block(ssid_reason)
                 except Exception as exc:  # noqa: BLE001 - 异常即挡回并留子原因
+                    msg = str(exc)[:160] or "无详情"
+                    if is_collect_exception(exc):
+                        return block("采集未就绪：安全复核采集失败（%s：%s）"
+                                     % (type(exc).__name__, msg))
                     return block("安全复核异常（%s：%s）"
-                                 % (type(exc).__name__,
-                                    str(exc)[:160] or "无详情"))
+                                 % (type(exc).__name__, msg))
                 if not disconnect:
                     return True
                 from campus_hot_standby import _check_safe_remote, _wifi_ipv6_addresses
@@ -4938,14 +5010,10 @@ class TrayApp:
                               or "原因未记录")
                     self.log.info("[无线会话恢复] 重新登录前安全复核未通过"
                                   "（%s），中止 POST，未消耗冷却" % reason)
-                    # 采集未就绪单独标记：短退避不计惩罚（v0.13.25）；
+                    # 采集未就绪单独标记：短退避不计惩罚（v0.13.25/v0.13.26）；
                     # 其余门控挡回维持分级退避/停放报警。
                     error = ("E_COLLECT_NOT_READY"
-                             if reason.startswith("采集未就绪")
-                             or "网络快照不可信" in reason and any(
-                                 token in reason.upper() for token in (
-                                     "STALE", "COLLECTING", "COLLECT_ERROR",
-                                     "COLLECT_TIMEOUT", "PARTIAL", "NO_DATA"))
+                             if is_collect_not_ready_reason(reason)
                              else "E_POST_GUARD_BLOCKED")
                     return BackupLinkResult(
                         error=error,
@@ -5004,19 +5072,21 @@ class TrayApp:
                     # 不计惩罚，而不是让控制器按 renewed=None 计挡回。
                     reason = (getattr(self, "_portal_post_guard_reason", "")
                               or getattr(self, "_wifi_gate_reason", ""))
-                    if reason.startswith("采集未就绪") or (
-                            "网络快照不可信" in reason and any(
-                                token in reason.upper() for token in (
-                                    "STALE", "COLLECTING", "COLLECT_ERROR",
-                                    "COLLECT_TIMEOUT", "PARTIAL", "NO_DATA"))):
+                    if is_collect_not_ready_reason(reason):
                         from campus_snnu import BackupLinkResult
                         return BackupLinkResult(
                             error="E_COLLECT_NOT_READY",
                             detail="采集未就绪（POST 未发出）：%s" % reason)
                 return outcome
         except Exception as exc:
+            msg = str(exc)[:160] or "无详情"
             self.log.warning(f"[无线会话恢复] {stage}未完成，已用 {time.monotonic() - started:.1f} 秒，"
-                             f"原因 {type(exc).__name__}：{str(exc)[:160] or '无详情'}")
+                             f"原因 {type(exc).__name__}：{msg}")
+            if is_collect_exception(exc):
+                from campus_snnu import BackupLinkResult
+                return BackupLinkResult(
+                    error="E_COLLECT_NOT_READY",
+                    detail="采集未就绪（%s）：%s" % (stage, msg))
             return None
 
     def _verify_lifeline_paths(self, primary, alternate, *, on_missing_evidence=None,

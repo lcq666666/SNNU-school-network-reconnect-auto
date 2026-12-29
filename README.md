@@ -1,5 +1,9 @@
 # 校园网自动重连助手（SNNU · Windows · Clash Verge Rev）
 
+## v0.13.26 修复第一档假死恢复采集异常与 SSID 查询误判停放（2026-12-29）
+
+v0.13.25 打通快照刷新后暴露出后半段两类新挡回（两次「SSID 不是目标校园网」、三次采集批量查询异常，40 分钟触发报警停放、POST 从未发出）。修复：①`health_batch` 默认路由改走 CIM `MSFT_NetRoute` 提速，单轮会话重建内对 `preflight→relogin` 连续核对复用 3 秒内 `collect_health` 报告减少重复 PowerShell 冷启动；②`collect_health` / 批量查询超时异常统一归入 `E_COLLECT_NOT_READY`（短退避不计挡回、不停放、不消耗 6 小时冷却）；③`wifi_state` 校验同时检查 `(ssid, state)`，瞬时 `netsh` 失败/超时先重试一次、仍失败走 `E_COLLECT_NOT_READY` 不误判为异 SSID，日志完整输出实测 SSID/状态/接口/期望值。
+
 ## v0.13.25 采集预算自洽 + guard 有界等待 + 第一档 DEGRADED 强护栏（2026-12-28）
 
 假死后采集 5.2s→26.4s、发布周期 ~43s、快照 max_age=30s 必过期，portal_post_guard 硬卡 trusted 挡第一档 4 次停放。修复：①采集提速+预算自洽——两轴并行、探针超时封顶、health_batch 首试+重试统一总预算（不再双倍）、自适应间隔封顶保证耗时+间隔≤max_age、必填失败降级部分快照（恒不可信、不得成为 LKG）；snapshot_timeout 默认 45→18（旧默认自动迁移）。②guard 判定前 singleflight 有界等待刷新（上限 8s），超期记「采集未就绪」短退避 15s、不计挡回惩罚/不停放/不升级第二档。③第一档可凭 DEGRADED LKG 放行但强护栏：窗口收紧（LKG 年龄≤60s）、实时 collect_health/源IP/SSID/物理适配器硬复核、代理/TUN 相对 LKG 零变化、旧值禁止回写；第二档维持 trusted 硬门。④挡回子原因全覆盖留痕。⑤UU 自动恢复（remote_restart_enabled）默认开启（显式关闭仍被尊重）。代理/TUN 配置本身不被本版修改。

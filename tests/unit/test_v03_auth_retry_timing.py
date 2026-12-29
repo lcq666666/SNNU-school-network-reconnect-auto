@@ -112,14 +112,42 @@ def test_already_connected_wifi_skips_empty_repair_cycle(tmp_path):
 
 
 def test_relogin_during_degraded_check_starts_new_budget(tmp_path):
+    # The repair round itself must not count as a submitted tier-1
+    # renewal here: since v0.13.26 an auth-confirmed, public-unconfirmed
+    # submitted result is tier-1 evidence that unlocks tier 2, so no
+    # degraded recheck is scheduled after it (see the next test).  A
+    # failed POST still schedules the recheck, and a relogin submitted
+    # during that check restarts the POST budget from the relogin.
     controller, _, _ = offline(tmp_path)
-    controller.ops.repair = Mock(return_value=_run(login=(True, "ok"))[0])
+    controller.ops.repair = Mock(return_value=_run(
+        login=LoginOutcome(False, "timeout",
+                           error_code="E_PORTAL_UNREACHABLE"))[0])
     controller.ops.recheck_degraded = Mock(return_value=RepairResult(auth_ok=True))
     controller.tick(1000)
     controller.tick(1030)
     controller.tick(1300)
+    controller.ops.recheck_degraded.assert_called_once()
     controller.ops.repair.assert_called_once()
     assert controller.state["next_action"] == 1330
+
+
+def test_submitted_degraded_counts_as_tier1_without_recheck(tmp_path):
+    # v0.13.26: tier-1 already submitted, public access unconfirmed.
+    # Scheduling the 30 s degraded recheck (and its budget restart)
+    # would re-lock tier 2, so the round counts toward escalation
+    # instead; without a disconnect tier the next repair still waits
+    # the full POST spacing.
+    controller, _, _ = offline(tmp_path)
+    controller.ops.repair = Mock(return_value=_run(login=(True, "ok"))[0])
+    controller.ops.recheck_degraded = Mock(return_value=RepairResult(auth_ok=True))
+    controller.tick(1000)
+    assert controller.state["next_action"] == 1300
+    controller.tick(1030)
+    controller.ops.recheck_degraded.assert_not_called()
+    controller.ops.repair.assert_called_once()
+    controller.tick(1300)
+    assert controller.ops.repair.call_count == 2
+    assert controller.state["next_action"] == 1600
 
 
 def test_login_page_get_failure_is_not_post_timeout():
