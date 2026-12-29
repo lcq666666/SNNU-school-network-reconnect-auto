@@ -1304,17 +1304,27 @@ def repair_service(session: Any, options: RepairOptions, clock: Callable[[], flo
     reused = outcome.already_authenticated and seconds_left() is not None
     for delay in ((0,) if reused else (3, 5, 8)):
         if cancelled():
-            return _result(port=port, network_ok=None, auth_ok=True,
-                           error_code=E_CANCELLED, retryable=False,
-                           status=PortalStatus.STOPPING,
-                           detail="已取消，停止等待公网恢复")
+            # Auth already confirmed; a deadline/cancel during the public
+            # recheck must not masquerade as STOPPING with network_ok=None,
+            # which reset the degraded escalation and locked tier2 forever
+            # (2026-12-29).  Report confirmed-auth degraded instead.
+            return _result(port=port, network_ok=False, auth_ok=True,
+                           error_code=E_PROBE_UNRELIABLE, retryable=True,
+                           status=PortalStatus.AUTHENTICATED_DEGRADED,
+                           already_authenticated=outcome.already_authenticated,
+                           detail="Portal 已认证，公网复核因恢复窗口到期未完成")
         if delay:
             sleep(delay)
         if cancelled():
-            return _result(port=port, network_ok=None, auth_ok=True,
-                           error_code=E_CANCELLED, retryable=False,
-                           status=PortalStatus.STOPPING,
-                           detail="已取消，停止等待公网恢复")
+            # Auth already confirmed; a deadline/cancel during the public
+            # recheck must not masquerade as STOPPING with network_ok=None,
+            # which reset the degraded escalation and locked tier2 forever
+            # (2026-12-29).  Report confirmed-auth degraded instead.
+            return _result(port=port, network_ok=False, auth_ok=True,
+                           error_code=E_PROBE_UNRELIABLE, retryable=True,
+                           status=PortalStatus.AUTHENTICATED_DEGRADED,
+                           already_authenticated=outcome.already_authenticated,
+                           detail="Portal 已认证，公网复核因恢复窗口到期未完成")
         online = False
         try:
             online, _via = adapters.probe_online(session)

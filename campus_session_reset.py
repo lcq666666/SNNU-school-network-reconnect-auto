@@ -420,14 +420,14 @@ def reset_wireless_session(*, session, wifi, mac, account, journal, primary_read
                 log("无线会话恢复：POST 前安全复核未通过，未发出，不消耗冷却")
                 return None
         from campus_recovery_deadline import operation_timeout, seconds_left
-        operation_timeout(1, reserve=25 if disconnect_first else 15)
+        operation_timeout(1, reserve=55 if disconnect_first else 40)
         if disconnect_first and not _identity_matches(
                 session, base, wifi, mac, account, log, operator):
             log("无线会话第二档：断开前身份复核未通过，保留现有会话")
             return None
         if cancelled():
             return None
-        operation_timeout(1, reserve=20 if disconnect_first else 15)
+        operation_timeout(1, reserve=50 if disconnect_first else 40)
         record = {"last_attempt": now, "stage": "reserved", "if_index": wifi.if_index}
         atomic_json(journal, record)
         disconnect_sent = False

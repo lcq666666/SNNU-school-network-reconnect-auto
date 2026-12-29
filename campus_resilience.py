@@ -56,7 +56,7 @@ class CampusRecoveryWindow:
         if (config.get("standby_session_reset_enabled") and not self.extended
                 and not self.backup_enabled(config)):
             # Anchor to the existing deadline. Rechecks must never renew the budget.
-            self.expires_at += 45.0
+            self.expires_at += 75.0
             self.extended = True
         return campus_deadline(self.expires_at, self.clock)
 
@@ -800,6 +800,32 @@ class RecoveryController:
                         delay = max(
                             delay,
                             float(self.policy.degraded_escalation_backoff))
+                elif (outcome.auth_ok is True
+                      and outcome.network_ok is not True
+                      and not outcome.no_login_sent
+                      and not outcome.needs_user):
+                    # Tier1 already submitted login but public access is
+                    # unconfirmed/failed: this is confirmed ghost state,
+                    # never reset escalation (2026-12-29 tier2 lock).
+                    self._degraded_escalated = True
+                    if self._disconnect_pending():
+                        self._degraded_post_rounds += 1
+                        needed = max(1, int(
+                            self.policy.degraded_disconnect_rounds))
+                        self.log("Portal 假在线第一档已提交登录、公网未确认，"
+                                 "连续第 %d/%d 轮" % (
+                                     self._degraded_post_rounds, needed))
+                        if self._degraded_post_rounds >= needed:
+                            outcome, ok, detail, delay = \
+                                self._disconnect_relogin(outcome, delay)
+                        else:
+                            delay = 30.0
+                    elif self._disconnect_done:
+                        delay = max(delay, float(
+                            self.policy.degraded_disconnect_backoff))
+                    else:
+                        delay = max(delay, float(
+                            self.policy.degraded_escalation_backoff))
                 else:
                     self._reset_degraded_escalation()
                 if not ok:
