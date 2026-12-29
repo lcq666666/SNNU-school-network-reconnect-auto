@@ -20,7 +20,7 @@ def test_b_window_180():
 
 
 def test_c_uu_result_oriented():
-    assert "不属于任何可用路径恢复事件：不重启 UU" not in src("campus_recovery.py")
+    assert "结果导向需先有断网证据" in src("campus_recovery.py")
 
 
 def test_d_cooldown_short():

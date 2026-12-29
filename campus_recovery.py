@@ -177,6 +177,7 @@ class RecoveryCoordinator:
         self._verify_requested: Dict[str, int] = {}
         #: 每个路径在哪一世代被「恢复事件」授权重启 UU（验证通过后消费）。
         self._uu_armed: Dict[str, int] = {}
+        self._had_failed_verification = False
 
     # ---- 状态声明 ---- #
     def update_network(self, *, network_epoch: int, active_path: Optional[str],
@@ -264,6 +265,7 @@ class RecoveryCoordinator:
                     verify_path=path, verification_epoch=self.verification_epoch)
 
         if not allowed:
+            self._had_failed_verification = True
             reason = "接口受限验证未通过（%s）：不重启 UU" % (detail or "未验证")
             return RecoveryPlan(verified=False, steps=(), notes=(reason,), **base)
 
@@ -273,8 +275,12 @@ class RecoveryCoordinator:
                                 notes=(note,), **base)
 
         if self._uu_armed.get(path) != epoch:
-            # v0.13.27 C: 结果导向——公网已验证恢复即安排UU重启，不看事件分类
+            if not self._had_failed_verification:
+                note = "启动/正常验证且无此前失败：不重启 UU（结果导向需先有断网证据）"
+                return RecoveryPlan(verified=True, steps=(), notes=(note,), **base)
+            # v0.13.27 C: 结果导向——此前验证失败、现公网恢复即重启UU
             self._uu_armed[path] = epoch
+            self._had_failed_verification = False
 
         if (self.last_uu_restart_at is not None
                 and float(now) - float(self.last_uu_restart_at) < self.uu_cooldown):
