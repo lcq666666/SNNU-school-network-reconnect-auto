@@ -255,7 +255,7 @@ def test_verification_without_recovery_event_never_restarts_uu():
     follow = coordinator.on_verification(_verified(rec.PATH_ETHERNET), now=1.0)
 
     assert follow.schedules_uu_restart is False
-    assert any("不属于任何可用路径恢复事件" in note for note in follow.notes), follow.notes
+    assert any("结果导向需先有断网证据" in note for note in follow.notes), follow.notes
 
 
 def test_event_without_resolved_path_only_records():

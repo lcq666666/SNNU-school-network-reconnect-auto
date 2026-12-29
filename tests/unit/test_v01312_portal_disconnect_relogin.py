@@ -93,7 +93,7 @@ def test_tier2_fires_after_two_more_degraded_rounds(tmp_path):
     assert calls["disconnect"] == 1
     assert any("第二档" in line and "断开" in line for line in logs)
     # Still dead after tier 2: long backoff + human alarm.
-    assert controller.state["next_action"] == now[0] + 900.0
+    assert controller.state["next_action"] == now[0] + 300.0
     assert any("需人工处理" in line for line in logs)
 
 
