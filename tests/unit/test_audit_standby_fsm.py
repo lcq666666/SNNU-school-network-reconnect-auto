@@ -115,7 +115,7 @@ def test_h1_reserved_journal_expiry_and_corrupt_files(monkeypatch, tmp_path):
     guard, session, link, adapter, original, _ = _standby_harness(
         monkeypatch, tmp_path / "active_r", cfg=cfg, online=False,
         login_fn=lambda *a, **k: pytest.fail("must not login"),
-        journal_data={"stage": "reserved", "last_attempt": 99_000.0, "if_index": 5}, now_wall=100_000.0)
+        journal_data={"stage": "reserved", "last_attempt": 99_800.0, "if_index": 5}, now_wall=100_000.0)
     assert "待确认事务" in guard.authenticate(session, 8602, link, adapter, cfg, original).detail
 
     guard, session, link, adapter, original, journal = _standby_harness(

@@ -124,7 +124,7 @@ def test_guard_blocked_post_uses_graded_short_backoff(monkeypatch, tmp_path):
     assert any("POST 未发出" in line and "不消耗" in line for line in logs)
     # Inside the short backoff: refused, relogin not called again.
     args["clock"] = lambda: 1030
-    assert reset(**args) is None and calls == ["login"]
+    assert reset(**args) .error == "E_SESSION_RESET_COOLDOWN" and calls == ["login"]
     # After 60 s (not 6 h) it retries; second block grades to 180 s.
     args["clock"] = lambda: 1061
     assert reset(**args) is blocked

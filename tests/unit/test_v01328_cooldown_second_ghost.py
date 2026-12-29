@@ -21,7 +21,7 @@ def test_not_restored_short_backoff_and_cooldown_error(monkeypatch,tmp_path):
         return NS(ok=False,repair=RepairResult(network_ok=False,auth_ok=True,no_login_sent=False))
     first=_run(monkeypatch,tmp_path,now,relogin)
     assert first.repair.auth_ok is True
-    data=json.loads((tmp_path/"wireless-session-reset.json").read_text())
+    data=json.loads((tmp_path/"wireless-session-reset.json").read_text(encoding="utf-8"))
     assert data["stage"]=="not_restored" and data["next_retry_at"]==1300.0
     now["t"]+=25*60  # 二次假死间隔25分钟：短退避已过，可重试
     second=_run(monkeypatch,tmp_path,now,lambda:NS(ok=True,repair=RepairResult(network_ok=True,auth_ok=True)))
