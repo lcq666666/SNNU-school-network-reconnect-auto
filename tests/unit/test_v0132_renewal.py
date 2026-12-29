@@ -18,7 +18,7 @@ def test_slow_confirmed_session_reaches_bound_login(monkeypatch, tmp_path, elaps
 
     def renew(result):
         now[0] = elapsed
-        assert seconds_left() == 90 - elapsed
+        assert seconds_left() == 120 - elapsed
         restored = reset(**args)
         assert reset(**args) is None
         return restored
@@ -36,7 +36,7 @@ def test_slow_confirmed_session_reaches_bound_login(monkeypatch, tmp_path, elaps
 
 
 @pytest.mark.parametrize("enabled,backups,total", [
-    (False, [], 45), (True, ["backup"], 45), (True, [], 90),
+    (False, [], 45), (True, ["backup"], 45), (True, [], 120),
 ])
 def test_rechecks_cannot_extend_again_or_resurrect_expired_attempt(enabled, backups, total):
     now = [100]
@@ -57,7 +57,7 @@ def test_rechecks_cannot_extend_again_or_resurrect_expired_attempt(enabled, back
         assert seconds_left() == 45
 
 
-@pytest.mark.parametrize("elapsed,still_failed", [(78, True), (54, False)])
+@pytest.mark.parametrize("elapsed,still_failed", [(108, True), (54, False)])
 def test_no_logoff_without_time_or_after_recovery(monkeypatch, tmp_path, elapsed, still_failed):
     reset, session, args, calls = setup_reset(monkeypatch, tmp_path)
     args["primary_ready"] = lambda: still_failed
